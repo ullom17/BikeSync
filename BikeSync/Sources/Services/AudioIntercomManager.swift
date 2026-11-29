@@ -10,19 +10,28 @@ public protocol AudioIntercomDelegate: AnyObject {
 }
 
 public final class AudioIntercomManager: NSObject, ObservableObject {
-    @Published public var isOpenMicEnabled: Bool = false
-    @Published public var isPushToTalkPressed: Bool = false
+    @Published public var isOpenMicEnabled: Bool = false {
+        didSet {
+            if isOpenMicEnabled { ensureAudioEngineStarted() }
+        }
+    }
+    @Published public var isPushToTalkPressed: Bool = false {
+        didSet {
+            if isPushToTalkPressed { ensureAudioEngineStarted() }
+        }
+    }
     @Published public var isMuted: Bool = false
     @Published public var isHeadsetConnected: Bool = false
     @Published public var currentInputLevel: Float = 0.0
     
     public weak var delegate: AudioIntercomDelegate?
     
-    private let audioEngine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private var audioEngine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var isEngineRunning = false
     
     // Low-bandwidth voice standard: 16 kHz Mono PCM
-    private let voiceFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
+    private let voiceFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)
     
     public var shouldTransmitAudio: Bool {
         guard !isMuted else { return false }
@@ -32,7 +41,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     public override init() {
         super.init()
         setupAudioSession()
-        setupAudioEngine()
         monitorAudioRouteChanges()
     }
     
@@ -45,35 +53,59 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                 options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
             )
             try session.setPreferredSampleRate(16000)
-            try session.setPreferredIOBufferDuration(0.02) // 20ms low-latency buffer
-            try session.setActive(true)
+            try session.setPreferredIOBufferDuration(0.02)
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
             checkHeadsetConnection()
         } catch {
             logger.error("Audio session config failed: \(error.localizedDescription)")
         }
     }
     
-    private func setupAudioEngine() {
-        let inputNode = audioEngine.inputNode
+    public func ensureAudioEngineStarted() {
+        guard !isEngineRunning else { return }
+        
+        // Request microphone permission first
+        AVAudioApplication.requestRecordPermission { [weak self] granted in
+            guard granted, let self = self else { return }
+            DispatchQueue.main.async {
+                self.startAudioEngine()
+            }
+        }
+    }
+    
+    private func startAudioEngine() {
+        guard !isEngineRunning else { return }
+        guard let voiceFormat = self.voiceFormat else { return }
+        
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        
+        self.audioEngine = engine
+        self.playerNode = player
+        
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: voiceFormat)
+        
+        let inputNode = engine.inputNode
         let inputFormat = inputNode.inputFormat(forBus: 0)
         
-        // Attach player node for receiving partner's voice
-        audioEngine.attach(playerNode)
-        audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: voiceFormat)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            logger.error("Invalid input format from microphone hardware.")
+            return
+        }
         
-        // Format converter for mic input -> 16kHz mono PCM
-        let converter = AVAudioConverter(from: inputFormat, to: voiceFormat)!
+        guard let converter = AVAudioConverter(from: inputFormat, to: voiceFormat) else {
+            logger.error("Could not create audio converter from \(inputFormat) to \(voiceFormat)")
+            return
+        }
         
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, time in
             guard let self = self else { return }
             
-            // Calculate audio input meter for UI visualizer
             self.calculateAudioLevel(buffer: buffer)
-            
             guard self.shouldTransmitAudio else { return }
             
-            // Convert to 16kHz mono
-            let outputBuffer = AVAudioPCMBuffer(pcmFormat: self.voiceFormat, frameCapacity: 1024)!
+            guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: voiceFormat, frameCapacity: 1024) else { return }
             var error: NSError?
             converter.convert(to: outputBuffer, error: &error) { inNumPackets, outStatus in
                 outStatus.pointee = .haveData
@@ -81,16 +113,17 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             }
             
             if let channelData = outputBuffer.int16ChannelData {
-                let byteCount = Int(outputBuffer.frameLength) * 2 // 16-bit = 2 bytes
+                let byteCount = Int(outputBuffer.frameLength) * 2
                 let data = Data(bytes: channelData[0], count: byteCount)
                 self.delegate?.audioIntercom(self, didCaptureAudioChunk: data)
             }
         }
         
         do {
-            try audioEngine.start()
-            playerNode.play()
-            logger.info("Audio engine running.")
+            try engine.start()
+            player.play()
+            self.isEngineRunning = true
+            logger.info("Audio engine running safely.")
         } catch {
             logger.error("Failed to start audio engine: \(error.localizedDescription)")
         }
@@ -98,7 +131,10 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     
     /// Plays an incoming audio chunk from partner through Bluetooth headset or speaker
     public func playIncomingAudio(data: Data) {
-        let frameCount = UInt32(data.count / 2) // 16-bit
+        ensureAudioEngineStarted()
+        guard let voiceFormat = self.voiceFormat, let playerNode = self.playerNode else { return }
+        
+        let frameCount = UInt32(data.count / 2)
         guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: voiceFormat, frameCapacity: frameCount) else { return }
         pcmBuffer.frameLength = frameCount
         

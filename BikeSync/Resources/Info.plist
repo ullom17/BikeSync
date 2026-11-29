@@ -26,6 +26,18 @@
 		<string>bluetooth-peripheral</string>
 		<string>location</string>
 	</array>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>BikeSync uses Bluetooth to connect directly to your riding partner's phone and your Bluetooth headset without cell service.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>BikeSync advertises your presence to your cycling partner over Bluetooth.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>BikeSync uses the microphone for hands-free and walkie-talkie audio intercom with your riding partner.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>BikeSync uses GPS to show your location on the map and share it directly with your partner.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>BikeSync tracks your ride, navigation, and partner distance continuously even when the screen is locked.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>BikeSync uses peer-to-peer Wi-Fi and Bluetooth to talk to your partner without cellular coverage.</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>BikeSync reads health data to display your workout stats.</string>
 	<key>NSHealthUpdateUsageDescription</key>

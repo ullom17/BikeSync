@@ -24,18 +24,24 @@ public final class HealthKitService: ObservableObject {
             return
         }
         
-        let typesToShare: Set<HKSampleType> = [
-            HKObjectType.workoutType(),
-            HKQuantityType.quantityType(forIdentifier: .distanceCycling)!,
-            HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned)!
-        ]
+        var typesToShare: Set<HKSampleType> = [HKObjectType.workoutType()]
+        if let cyclingDist = HKQuantityType.quantityType(forIdentifier: .distanceCycling) {
+            typesToShare.insert(cyclingDist)
+        }
+        if let energy = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned) {
+            typesToShare.insert(energy)
+        }
         
-        let typesToRead: Set<HKObjectType> = [
-            HKObjectType.workoutType(),
-            HKQuantityType.quantityType(forIdentifier: .distanceCycling)!,
-            HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned)!,
-            HKQuantityType.quantityType(forIdentifier: .heartRate)!
-        ]
+        var typesToRead: Set<HKObjectType> = [HKObjectType.workoutType()]
+        if let cyclingDist = HKQuantityType.quantityType(forIdentifier: .distanceCycling) {
+            typesToRead.insert(cyclingDist)
+        }
+        if let energy = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned) {
+            typesToRead.insert(energy)
+        }
+        if let hr = HKQuantityType.quantityType(forIdentifier: .heartRate) {
+            typesToRead.insert(hr)
+        }
         
         healthStore.requestAuthorization(toShare: typesToShare, read: typesToRead) { success, error in
             DispatchQueue.main.async {
@@ -49,7 +55,6 @@ public final class HealthKitService: ObservableObject {
         }
     }
     
-    /// Starts an official Apple Health Outdoor Cycling Workout
     public func startCyclingWorkout() {
         guard isAuthorized else { return }
         let configuration = HKWorkoutConfiguration()
@@ -69,7 +74,6 @@ public final class HealthKitService: ObservableObject {
         }
     }
     
-    /// Finishes the workout and saves total miles and estimated calories to Apple Health & Fitness
     public func endCyclingWorkout(totalDistanceMiles: Double, estimatedCalories: Double, completion: ((Bool) -> Void)? = nil) {
         guard let builder = activeWorkoutBuilder, let startDate = workoutStartDate else {
             completion?(false)
@@ -79,18 +83,14 @@ public final class HealthKitService: ObservableObject {
         let endDate = Date()
         var samples: [HKSample] = []
         
-        // 1. Cycling Distance sample
-        if totalDistanceMiles > 0 {
+        if totalDistanceMiles > 0, let distanceType = HKQuantityType.quantityType(forIdentifier: .distanceCycling) {
             let distanceQuantity = HKQuantity(unit: .mile(), doubleValue: totalDistanceMiles)
-            let distanceType = HKQuantityType.quantityType(forIdentifier: .distanceCycling)!
             let distanceSample = HKCumulativeQuantitySample(type: distanceType, quantity: distanceQuantity, start: startDate, end: endDate)
             samples.append(distanceSample)
         }
         
-        // 2. Active Calories sample
-        if estimatedCalories > 0 {
+        if estimatedCalories > 0, let energyType = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned) {
             let energyQuantity = HKQuantity(unit: .kilocalorie(), doubleValue: estimatedCalories)
-            let energyType = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned)!
             let energySample = HKCumulativeQuantitySample(type: energyType, quantity: energyQuantity, start: startDate, end: endDate)
             samples.append(energySample)
         }
@@ -105,7 +105,7 @@ public final class HealthKitService: ObservableObject {
                             logger.error("Failed to finish workout: \(error.localizedDescription)")
                             completion?(false)
                         } else {
-                            logger.info("Cycling workout successfully recorded to Apple Health.")
+                            logger.info("Cycling workout recorded to Apple Health.")
                             completion?(true)
                         }
                     }
