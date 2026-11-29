@@ -8,7 +8,7 @@ import OSLog
 private let logger = Logger(subsystem: "com.bikesync.app", category: "MultipeerRadioManager")
 
 public struct DiscoveredRider: Identifiable, Equatable {
-    public var id: String { deviceUUID }
+    public var id: String { peerID.displayName }
     public let peerID: MCPeerID
     public let riderName: String
     public let deviceUUID: String
@@ -34,10 +34,13 @@ public protocol MultipeerRadioDelegate: AnyObject {
 }
 
 public final class MultipeerRadioManager: NSObject, ObservableObject {
-    public static let serviceType = "bikesync"
+    // Fresh Bonjour service channel so iOS mDNSResponder never collides with cached ghost peer records from older builds
+    public static let serviceType = "bikesync2"
     private let riderNameKey = "com.bikesync.riderName"
     private let deviceUUIDKey = "com.bikesync.deviceUUID"
     private let savedPartnersKey = "com.bikesync.savedPartners.v2"
+    private let archivedPeerIDKey = "com.bikesync.archivedPeerID.v3"
+    private let archivedPeerNameKey = "com.bikesync.archivedPeerName.v3"
     
     public let myDeviceUUID: String
     
@@ -69,12 +72,12 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     
     private let speechSynthesizer = AVSpeechSynthesizer()
     private var virtualPartnerTimer: Timer?
-    private var connectWatchdogTimer: Timer?
     private var virtualPartnerAngle: Double = 0.0
     private var lastBaseCoord: CLLocationCoordinate2D?
     private var lastInviteSentTimestamp: TimeInterval = 0
-    private var lastInvitedPeerID: MCPeerID?
     private var peerDisplayNamesByPeerID: [MCPeerID: String] = [:]
+    /// Only true after a real connection succeeds in this session, so initial pairing never collides with background auto-invites
+    private var hasConnectedOnceThisSession: Bool = false
     
     public var isPaired: Bool {
         connectionState == .connected || isVirtualPartnerActive
@@ -84,7 +87,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         if let existingUUID = UserDefaults.standard.string(forKey: deviceUUIDKey), !existingUUID.isEmpty {
             self.myDeviceUUID = existingUUID
         } else {
-            let newUUID = String(UUID().uuidString.prefix(8)).uppercased()
+            let newUUID = String(UUID().uuidString.prefix(6)).uppercased()
             UserDefaults.standard.set(newUUID, forKey: deviceUUIDKey)
             self.myDeviceUUID = newUUID
         }
@@ -95,14 +98,14 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
             defaultName = saved
         } else {
             let suffix = Int.random(in: 10...99)
-            defaultName = "Rider #\(suffix)"
+            defaultName = "Rider \(suffix)"
             UserDefaults.standard.set(defaultName, forKey: riderNameKey)
         }
         self.myRiderName = defaultName
         super.init()
         
         loadSavedPartners()
-        setupMultipeerSession(withName: defaultName)
+        setupMultipeerSession(withName: defaultName, forceNewPeerID: false)
     }
     
     // MARK: - Saved / Trusted Partners Persistence
@@ -150,30 +153,40 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     }
     
     private func cleanDisplayName(_ raw: String) -> String {
-        if let range = raw.range(of: " [") {
-            return String(raw[..<range.lowerBound])
-        }
-        if let range = raw.range(of: " • ") {
+        if let range = raw.range(of: " (") {
             return String(raw[..<range.lowerBound])
         }
         return raw
     }
     
-    // MARK: - Session Lifecycle
-    private func makeFreshMCSession() -> MCSession {
-        // Use .none encryption preference for fastest (<0.5s) handshake across same-Apple-ID sideloaded devices
-        let newSession = MCSession(peer: myPeerID, securityIdentity: nil, encryptionPreference: .none)
-        newSession.delegate = self
-        return newSession
+    // MARK: - Stable Archived MCPeerID (Apple Recommended Best Practice)
+    private func loadOrCreatePeerID(forName safeName: String, forceNew: Bool) -> MCPeerID {
+        // Pure ASCII display name with short hardware tag so two phones with the same name or Apple ID never collide
+        let targetDisplayName = "\(safeName) (\(myDeviceUUID.prefix(3)))"
+        
+        if !forceNew,
+           let savedDisplayName = UserDefaults.standard.string(forKey: archivedPeerNameKey),
+           savedDisplayName == targetDisplayName,
+           let data = UserDefaults.standard.data(forKey: archivedPeerIDKey),
+           let unarchived = try? NSKeyedUnarchiver.unarchivedObject(ofClass: MCPeerID.self, from: data) {
+            return unarchived
+        }
+        
+        let newPeer = MCPeerID(displayName: targetDisplayName)
+        if let archived = try? NSKeyedArchiver.archivedData(withRootObject: newPeer, requiringSecureCoding: true) {
+            UserDefaults.standard.set(archived, forKey: archivedPeerIDKey)
+            UserDefaults.standard.set(targetDisplayName, forKey: archivedPeerNameKey)
+        }
+        return newPeer
     }
     
-    private func setupMultipeerSession(withName name: String) {
+    // MARK: - Session Lifecycle
+    private func setupMultipeerSession(withName name: String, forceNewPeerID: Bool) {
         let safeName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cyclist" : name
-        // Clean Bonjour-friendly peer name with hardware suffix so two phones with same Apple ID never collide
-        let uniquePeerName = "\(safeName) • \(myDeviceUUID.prefix(4))"
-        self.myPeerID = MCPeerID(displayName: uniquePeerName)
+        self.myPeerID = loadOrCreatePeerID(forName: safeName, forceNew: forceNewPeerID)
         
-        self.session = makeFreshMCSession()
+        self.session = MCSession(peer: myPeerID, securityIdentity: nil, encryptionPreference: .none)
+        self.session.delegate = self
         
         self.advertiser = MCNearbyServiceAdvertiser(
             peer: myPeerID,
@@ -194,106 +207,68 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         stopServices()
         myRiderName = trimmed
         discoveredRiders.removeAll()
-        setupMultipeerSession(withName: trimmed)
+        setupMultipeerSession(withName: trimmed, forceNewPeerID: true)
     }
     
     public func startServices() {
         advertiser?.startAdvertisingPeer()
         browser?.startBrowsingForPeers()
         DispatchQueue.main.async {
-            if !self.isPaired {
+            if !self.isPaired && self.connectionState == .notConnected {
                 self.pairingStatusMessage = self.discoveredRiders.isEmpty
                     ? "Scanning for nearby cyclists..."
-                    : "Found \(self.discoveredRiders.count) cyclist\(self.discoveredRiders.count == 1 ? "" : "s") nearby — tap Pair"
+                    : "Found \(self.discoveredRiders.count) cyclist\(self.discoveredRiders.count == 1 ? "" : "s") nearby — tap Pair on ONE phone"
             }
         }
-        logger.info("Multipeer radio advertising & scanning as \(self.myRiderName)")
+        logger.info("Multipeer radio advertising & scanning as \(self.myPeerID.displayName)")
     }
     
     public func stopServices() {
-        connectWatchdogTimer?.invalidate()
-        connectWatchdogTimer = nil
         advertiser?.stopAdvertisingPeer()
         browser?.stopBrowsingForPeers()
         session?.disconnect()
     }
     
-    /// Full radio reset: tears down any wedged MCSession, recreates a fresh peer/session, and restarts discovery
+    /// Full clean radio reset: stops advertiser & browser, disconnects session, creates fresh session+advertiser+browser together
     public func rescanForRiders() {
-        connectWatchdogTimer?.invalidate()
-        connectWatchdogTimer = nil
         lastInviteSentTimestamp = 0
-        lastInvitedPeerID = nil
-        
-        browser?.stopBrowsingForPeers()
-        advertiser?.stopAdvertisingPeer()
-        if !isPaired {
-            session?.disconnect()
-            connectionState = .notConnected
-            connectedPeer = nil
-            connectedPartnerName = nil
-        }
+        hasConnectedOnceThisSession = false
+        stopServices()
         discoveredRiders.removeAll()
+        connectionState = .notConnected
+        connectedPeer = nil
+        connectedPartnerName = nil
         pairingStatusMessage = "Resetting radio & scanning for nearby bikes..."
         
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self = self else { return }
-            if !self.isPaired {
-                self.setupMultipeerSession(withName: self.myRiderName)
-            } else {
-                self.startServices()
-            }
+            self.setupMultipeerSession(withName: self.myRiderName, forceNewPeerID: true)
         }
     }
     
-    /// Connects to a specific discovered rider using a guaranteed clean MCSession
+    /// Sends a single clean invitation without tearing down the active MCSession
     public func connectToRider(_ rider: DiscoveredRider) {
         if isVirtualPartnerActive {
             stopVirtualPartner()
         }
         guard !session.connectedPeers.contains(rider.peerID) else { return }
         
-        // If a previous connection attempt got stuck, recreate a fresh MCSession before inviting
-        if connectionState == .connecting || !session.connectedPeers.isEmpty {
-            session.disconnect()
-            session = makeFreshMCSession()
+        // Ignore duplicate tap if an invitation was already sent in the last 4 seconds
+        let now = Date().timeIntervalSince1970
+        if connectionState == .connecting && (now - lastInviteSentTimestamp) < 4.0 {
+            return
         }
         
-        lastInviteSentTimestamp = Date().timeIntervalSince1970
-        lastInvitedPeerID = rider.peerID
+        lastInviteSentTimestamp = now
         peerDisplayNamesByPeerID[rider.peerID] = rider.riderName
         
         DispatchQueue.main.async {
             self.connectionState = .connecting
             self.connectedPartnerName = rider.riderName
-            self.pairingStatusMessage = "Linking with \(rider.riderName)..."
+            self.pairingStatusMessage = "Step 1/3: Sent invite to \(rider.riderName)..."
         }
         registerSavedPartner(displayName: rider.riderName)
-        browser.invitePeer(rider.peerID, to: session, withContext: nil, timeout: 10)
-        
-        // Watchdog: if handshake hasn't completed in 8.5s, reset session state so user isn't stuck on "Connecting..."
-        connectWatchdogTimer?.invalidate()
-        connectWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 8.5, repeats: false) { [weak self] _ in
-            guard let self = self else { return }
-            if self.connectionState == .connecting && self.session.connectedPeers.isEmpty {
-                DispatchQueue.main.async {
-                    self.connectionState = .notConnected
-                    self.connectedPartnerName = nil
-                    self.session.disconnect()
-                    self.session = self.makeFreshMCSession()
-                    self.pairingStatusMessage = "Link timed out — tap Pair on ONE phone to connect"
-                }
-            }
-        }
-    }
-    
-    /// One-tap helper to pair with the first discovered rider nearby
-    public func pairWithNearestRider() {
-        if let first = discoveredRiders.first {
-            connectToRider(first)
-        } else {
-            rescanForRiders()
-        }
+        browser.invitePeer(rider.peerID, to: session, withContext: nil, timeout: 15)
     }
     
     public func respondToInvitation(accept: Bool) {
@@ -301,13 +276,9 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         let cleanName = peerDisplayNamesByPeerID[invite.peerID] ?? cleanDisplayName(invite.peerID.displayName)
         if accept {
             if isVirtualPartnerActive { stopVirtualPartner() }
-            if session.connectedPeers.isEmpty && connectionState == .connecting {
-                session.disconnect()
-                session = makeFreshMCSession()
-            }
             connectionState = .connecting
             connectedPartnerName = cleanName
-            pairingStatusMessage = "Accepting link from \(cleanName)..."
+            pairingStatusMessage = "Step 2/3: Accepted \(cleanName) — opening link..."
             registerSavedPartner(displayName: cleanName)
             invite.handler(true, session)
         } else {
@@ -317,14 +288,12 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     }
     
     public func disconnectPartner() {
-        connectWatchdogTimer?.invalidate()
-        connectWatchdogTimer = nil
+        hasConnectedOnceThisSession = false
         if isVirtualPartnerActive {
             stopVirtualPartner()
             return
         }
         session.disconnect()
-        session = makeFreshMCSession()
         DispatchQueue.main.async {
             self.connectionState = .notConnected
             self.connectedPeer = nil
@@ -493,19 +462,16 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
 extension MultipeerRadioManager: MCSessionDelegate {
     public func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
         DispatchQueue.main.async {
-            // Ignore callbacks from old torn-down sessions
-            guard session === self.session else { return }
             let cleanName = self.peerDisplayNamesByPeerID[peerID] ?? self.cleanDisplayName(peerID.displayName)
             
             switch state {
             case .connected:
-                self.connectWatchdogTimer?.invalidate()
-                self.connectWatchdogTimer = nil
                 let wasAlreadyConnected = (self.connectionState == .connected && self.connectedPeer == peerID)
+                self.hasConnectedOnceThisSession = true
                 self.connectionState = .connected
                 self.connectedPeer = peerID
                 self.connectedPartnerName = cleanName
-                self.pairingStatusMessage = "Paired with \(cleanName) ✅"
+                self.pairingStatusMessage = "Step 3/3: Paired with \(cleanName) ✅"
                 self.registerSavedPartner(displayName: cleanName)
                 if !wasAlreadyConnected {
                     self.speakAlert("Connected to \(cleanName)")
@@ -516,10 +482,11 @@ extension MultipeerRadioManager: MCSessionDelegate {
                 if self.session.connectedPeers.isEmpty {
                     self.connectionState = .connecting
                     self.connectedPartnerName = cleanName
-                    self.pairingStatusMessage = "Linking with \(cleanName)..."
+                    self.pairingStatusMessage = "Step 2/3: Opening direct radio link with \(cleanName)..."
                 }
                 
             case .notConnected:
+                // If another peer ID in the session is still actively connected, keep the active connection alive
                 if let activePeer = self.session.connectedPeers.first {
                     self.connectionState = .connected
                     self.connectedPeer = activePeer
@@ -529,24 +496,17 @@ extension MultipeerRadioManager: MCSessionDelegate {
                     return
                 }
                 
-                self.connectWatchdogTimer?.invalidate()
-                self.connectWatchdogTimer = nil
                 let wasConnected = (self.connectionState == .connected)
                 self.connectionState = .notConnected
                 self.connectedPeer = nil
                 self.connectedPartnerName = nil
-                
-                // Recreate a clean MCSession so the next reconnect attempt never hits stale channel state
-                self.session = self.makeFreshMCSession()
-                self.pairingStatusMessage = self.discoveredRiders.isEmpty
-                    ? "Scanning for nearby cyclists..."
-                    : "Found \(self.discoveredRiders.count) cyclist\(self.discoveredRiders.count == 1 ? "" : "s") nearby — tap Pair"
                 
                 if wasConnected {
                     let lastCoord = self.partnerTelemetry?.coordinate
                     let lastDist = self.lastKnownPartnerDistanceFeet
                     self.lastKnownPartnerCoordinate = lastCoord
                     self.partnerTelemetry = nil
+                    self.pairingStatusMessage = "Signal dropped — scanning to auto-reconnect..."
                     
                     var alertText = "Partner disconnected."
                     if let dist = lastDist, dist > 15 {
@@ -555,6 +515,8 @@ extension MultipeerRadioManager: MCSessionDelegate {
                     self.speakAlert(alertText)
                     self.delegate?.radioManagerDidLosePartner(self, lastCoordinate: lastCoord, lastDistanceFeet: lastDist)
                     self.delegate?.radioManager(self, didChangeState: .notConnected, peerName: cleanName)
+                } else {
+                    self.pairingStatusMessage = "Handshake didn't complete — tap Reset Radio below, then tap Pair"
                 }
                 
             @unknown default:
@@ -602,29 +564,6 @@ extension MultipeerRadioManager: MCSessionDelegate {
 extension MultipeerRadioManager: MCNearbyServiceAdvertiserDelegate {
     public func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peerID: MCPeerID, withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
         DispatchQueue.main.async {
-            if self.session.connectedPeers.contains(peerID) {
-                invitationHandler(false, nil)
-                return
-            }
-            
-            // Prevent simultaneous cross-invite deadlock: if both phones tapped Pair within 3s of each other,
-            // the phone with higher displayName yields its outgoing invite and accepts the incoming one on a fresh MCSession
-            let now = Date().timeIntervalSince1970
-            if self.connectionState == .connecting && (now - self.lastInviteSentTimestamp) < 4.5 {
-                if self.myPeerID.displayName < peerID.displayName {
-                    // We are the designated inviter; decline the redundant reverse invite so our outgoing invite completes cleanly
-                    invitationHandler(false, nil)
-                    return
-                } else {
-                    // Yield our outgoing invite and accept theirs on a clean session
-                    self.session.disconnect()
-                    self.session = self.makeFreshMCSession()
-                }
-            } else if self.session.connectedPeers.isEmpty && self.connectionState != .notConnected {
-                self.session.disconnect()
-                self.session = self.makeFreshMCSession()
-            }
-            
             let cleanName = self.peerDisplayNamesByPeerID[peerID] ?? self.cleanDisplayName(peerID.displayName)
             self.peerDisplayNamesByPeerID[peerID] = cleanName
             
@@ -632,7 +571,7 @@ extension MultipeerRadioManager: MCNearbyServiceAdvertiserDelegate {
                 if self.isVirtualPartnerActive { self.stopVirtualPartner() }
                 self.connectionState = .connecting
                 self.connectedPartnerName = cleanName
-                self.pairingStatusMessage = "Accepting link from \(cleanName)..."
+                self.pairingStatusMessage = "Step 1/3: Received invite from \(cleanName) — accepting..."
                 self.registerSavedPartner(displayName: cleanName)
                 invitationHandler(true, self.session)
             } else {
@@ -660,23 +599,18 @@ extension MultipeerRadioManager: MCNearbyServiceBrowserDelegate {
         let rider = DiscoveredRider(peerID: peerID, riderName: name, deviceUUID: remoteUUID, discoveredAt: Date())
         DispatchQueue.main.async {
             self.peerDisplayNamesByPeerID[peerID] = name
-            self.discoveredRiders.removeAll { $0.deviceUUID == remoteUUID || $0.riderName == name || $0.peerID == peerID }
+            self.discoveredRiders.removeAll { $0.peerID == peerID || $0.deviceUUID == remoteUUID }
             self.discoveredRiders.append(rider)
             
             if !self.isPaired && self.connectionState == .notConnected {
-                self.pairingStatusMessage = "Found \(self.discoveredRiders.count) cyclist\(self.discoveredRiders.count == 1 ? "" : "s") nearby — tap Pair"
+                self.pairingStatusMessage = "Found \(name) nearby — tap Pair on ONE phone"
             }
             
-            // Deterministic auto-reconnect for saved partners: wait 1.2s for discovery to settle, and ONLY the phone with smaller UUID sends the invite
-            if self.isTrustedAutoReconnectPartner(name) && self.myDeviceUUID < remoteUUID {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                    guard let self = self else { return }
-                    let now = Date().timeIntervalSince1970
-                    if !self.isPaired && self.connectionState == .notConnected && (now - self.lastInviteSentTimestamp) > 7.0 {
-                        if let currentMatch = self.discoveredRiders.first(where: { $0.deviceUUID == remoteUUID }) {
-                            self.connectToRider(currentMatch)
-                        }
-                    }
+            // ONLY auto-reconnect in the background if we were ALREADY paired during this ride session and temporarily lost signal!
+            // Never auto-fire background invitations at app launch while the user is manually pairing!
+            if self.hasConnectedOnceThisSession && !self.isPaired && self.connectionState == .notConnected {
+                if self.isTrustedAutoReconnectPartner(name) && self.myDeviceUUID < remoteUUID {
+                    self.connectToRider(rider)
                 }
             }
         }
@@ -688,7 +622,7 @@ extension MultipeerRadioManager: MCNearbyServiceBrowserDelegate {
             if !self.isPaired && self.connectionState == .notConnected {
                 self.pairingStatusMessage = self.discoveredRiders.isEmpty
                     ? "Scanning for nearby cyclists..."
-                    : "Found \(self.discoveredRiders.count) cyclist\(self.discoveredRiders.count == 1 ? "" : "s") nearby — tap Pair"
+                    : "Found \(self.discoveredRiders.count) cyclist\(self.discoveredRiders.count == 1 ? "" : "s") nearby — tap Pair on ONE phone"
             }
         }
     }

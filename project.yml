@@ -40,6 +40,8 @@ targets:
         NSBonjourServices:
           - "_bikesync._tcp"
           - "_bikesync._udp"
+          - "_bikesync2._tcp"
+          - "_bikesync2._udp"
         UIBackgroundModes:
           - audio
           - bluetooth-central
