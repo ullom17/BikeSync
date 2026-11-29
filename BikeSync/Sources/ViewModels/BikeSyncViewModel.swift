@@ -27,6 +27,7 @@ public final class BikeSyncViewModel: ObservableObject {
     
     private var telemetryTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
+    private var hasCenteredOnInitialGPS = false
     
     public init() {
         radioManager.delegate = self
@@ -36,6 +37,7 @@ public final class BikeSyncViewModel: ObservableObject {
         forwardChildChanges()
         
         locationManager.requestPermissions()
+        audioManager.ensureAudioEngineStarted()
         setupTelemetryBroadcastTimer()
         bindLocationAndPartnerUpdates()
     }
@@ -96,6 +98,17 @@ public final class BikeSyncViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] loc in
                 guard let self = self else { return }
+                if !self.hasCenteredOnInitialGPS {
+                    self.hasCenteredOnInitialGPS = true
+                    let region = MKCoordinateRegion(
+                        center: loc.coordinate,
+                        latitudinalMeters: 800,
+                        longitudinalMeters: 800
+                    )
+                    withAnimation(.easeInOut(duration: 0.5)) {
+                        self.mapPosition = .region(region)
+                    }
+                }
                 self.metricsManager.processLocationUpdate(loc)
                 if self.metricsManager.isRideActive {
                     self.navManager.recordBreadcrumb(loc)

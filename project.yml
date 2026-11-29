@@ -18,18 +18,30 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bikesync.app
-        INFOPLIST_KEY_CFBundleDisplayName: "BikeSync"
-        INFOPLIST_KEY_UIBackgroundModes: "audio, bluetooth-central, bluetooth-peripheral, location"
-        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "BikeSync uses Bluetooth to connect directly to your riding partner's phone and your Bluetooth headset without cell service."
-        INFOPLIST_KEY_NSBluetoothPeripheralUsageDescription: "BikeSync advertises your presence to your cycling partner over Bluetooth."
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: "BikeSync uses the microphone for hands-free and walkie-talkie audio intercom with your riding partner."
-        INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: "BikeSync uses GPS to show your location on the map and share it directly with your partner."
-        INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription: "BikeSync tracks your ride, navigation, and partner distance continuously even when the screen is locked."
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "BikeSync uses peer-to-peer Wi-Fi and Bluetooth to talk to your partner without cellular coverage."
-        INFOPLIST_KEY_NSHealthShareUsageDescription: "BikeSync reads your heart rate and cycling data during rides to monitor performance."
-        INFOPLIST_KEY_NSHealthUpdateUsageDescription: "BikeSync saves your outdoor cycling workouts, distance, route, and calories to Apple Health and Fitness."
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        TARGETED_DEVICE_FAMILY: "1"
     entitlements:
       path: BikeSync/Resources/BikeSync.entitlements
     info:
       path: BikeSync/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: BikeSync
+        UILaunchScreen:
+          UIColorName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocationWhenInUseUsageDescription: "BikeSync uses your GPS location to show your position on the map, measure your speed and distance, and share your location with your riding partner."
+        NSLocationAlwaysAndWhenInUseUsageDescription: "BikeSync tracks your ride, navigation, and partner distance continuously even when the screen is locked."
+        NSMicrophoneUsageDescription: "BikeSync uses the microphone for the walkie-talkie and hands-free intercom with your riding partner."
+        NSBluetoothAlwaysUsageDescription: "BikeSync uses Bluetooth to connect directly to your riding partner's phone and your Bluetooth headset without cell service."
+        NSBluetoothPeripheralUsageDescription: "BikeSync advertises your presence to your cycling partner over Bluetooth."
+        NSLocalNetworkUsageDescription: "BikeSync uses peer-to-peer Wi-Fi and Bluetooth to discover and communicate with your riding partner without cellular coverage."
+        NSBonjourServices:
+          - "_bikesync._tcp"
+          - "_bikesync._udp"
+        UIBackgroundModes:
+          - audio
+          - bluetooth-central
+          - bluetooth-peripheral
+          - location
