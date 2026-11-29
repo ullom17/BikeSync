@@ -2,7 +2,7 @@ import Foundation
 import CoreLocation
 
 /// Destination model for navigation, home base, and peer route syncing
-public struct NavDestination: Codable, Equatable, Identifiable {
+public struct NavDestination: Codable, Equatable, Hashable, Identifiable {
     public var id: String { "\(name)-\(latitude)-\(longitude)" }
     public let name: String
     public let subtitle: String

@@ -203,7 +203,7 @@ public final class BikeSyncViewModel: ObservableObject {
     
     public func navigateHome() {
         let start = locationManager.effectiveCoordinate
-        if let home = navManager.homeBase {
+        if navManager.homeBase != nil {
             navManager.navigateToHome(from: start) { [weak self] dest in
                 self?.frameDestination(dest)
                 self?.radioManager.broadcastDestination(dest)

@@ -54,7 +54,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             try session.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
-                options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers]
+                options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers]
             )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
             checkHeadsetConnection()
