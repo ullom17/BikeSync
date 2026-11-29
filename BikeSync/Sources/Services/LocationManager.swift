@@ -26,11 +26,12 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     private var dgpsLonOffset: Double = 0.0
     private var hasCalibratedDGPS: Bool = false
     
-    // CoreBluetooth BLE Proximity Ranging (Runs on dedicated background queue so it never blocks Main Thread)
+    // CoreBluetooth BLE Proximity Ranging (Runs on dedicated background queue ONLY after Multipeer is paired so it never jams BLE discovery!)
     private let bleServiceUUID = CBUUID(string: "B14E594E-C001-4A77-8888-B14E594EC001")
     private let bleQueue = DispatchQueue(label: "com.bikesync.bleRangingQueue", qos: .utility)
     private var centralManager: CBCentralManager?
     private var peripheralManager: CBPeripheralManager?
+    private var isBLERangingEnabled: Bool = false
     private var smoothedRSSI: Double = -55.0
     private var lastRSSIUpdateTime: TimeInterval = 0
     private var lastBLEMainPublishTime: TimeInterval = 0
@@ -65,7 +66,6 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         } else if status == .authorizedWhenInUse || status == .authorizedAlways {
             startTracking()
         }
-        startBLEProximityRanging()
     }
     
     private func startTracking() {
@@ -76,12 +76,40 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     }
     
     // MARK: - CoreBluetooth Close-Range RSSI Ranging
-    public func startBLEProximityRanging() {
-        if centralManager == nil {
-            centralManager = CBCentralManager(delegate: self, queue: bleQueue)
-        }
-        if peripheralManager == nil {
-            peripheralManager = CBPeripheralManager(delegate: self, queue: bleQueue)
+    /// Only enable BLE RSSI ranging AFTER MultipeerConnectivity has paired so continuous BLE scanning never starves Multipeer discovery
+    public func setBLEProximityRangingActive(_ active: Bool) {
+        bleQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.isBLERangingEnabled != active else { return }
+            self.isBLERangingEnabled = active
+            
+            if active {
+                if self.centralManager == nil {
+                    self.centralManager = CBCentralManager(delegate: self, queue: self.bleQueue)
+                } else if self.centralManager?.state == .poweredOn {
+                    self.centralManager?.scanForPeripherals(
+                        withServices: [self.bleServiceUUID],
+                        options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+                    )
+                }
+                
+                if self.peripheralManager == nil {
+                    self.peripheralManager = CBPeripheralManager(delegate: self, queue: self.bleQueue)
+                } else if self.peripheralManager?.state == .poweredOn {
+                    let advertisementData: [String: Any] = [
+                        CBAdvertisementDataServiceUUIDsKey: [self.bleServiceUUID],
+                        CBAdvertisementDataLocalNameKey: "BikeSync"
+                    ]
+                    self.peripheralManager?.startAdvertising(advertisementData)
+                }
+            } else {
+                self.centralManager?.stopScan()
+                self.peripheralManager?.stopAdvertising()
+                DispatchQueue.main.async {
+                    self.bleEstimatedDistanceFeet = nil
+                    self.latestPartnerRSSI = nil
+                }
+            }
         }
     }
     
@@ -254,7 +282,7 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
 // MARK: - CoreBluetooth BLE RSSI Ranging Delegates
 extension LocationManager: CBCentralManagerDelegate, CBPeripheralManagerDelegate {
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn {
+        if central.state == .poweredOn && isBLERangingEnabled {
             central.scanForPeripherals(
                 withServices: [bleServiceUUID],
                 options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
@@ -293,7 +321,7 @@ extension LocationManager: CBCentralManagerDelegate, CBPeripheralManagerDelegate
     }
     
     public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-        if peripheral.state == .poweredOn {
+        if peripheral.state == .poweredOn && isBLERangingEnabled {
             let advertisementData: [String: Any] = [
                 CBAdvertisementDataServiceUUIDsKey: [bleServiceUUID],
                 CBAdvertisementDataLocalNameKey: "BikeSync"

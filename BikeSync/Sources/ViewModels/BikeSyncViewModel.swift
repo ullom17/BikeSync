@@ -155,17 +155,20 @@ public final class BikeSyncViewModel: ObservableObject {
         guard let partner = radioManager.partnerTelemetry, radioManager.isPaired else {
             isPartnerExceedingDistanceAlert = false
             displayedPartnerCoordinate = nil
+            let count = radioManager.discoveredRiders.count
             if state == .connecting {
-                distanceStringToPartner = "Connecting..."
-                partnerRelativePosition = radioManager.connectedPartnerName ?? "Partner"
+                distanceStringToPartner = "Linking..."
+                partnerRelativePosition = radioManager.connectedPartnerName ?? "Connecting"
+            } else if count > 0 {
+                distanceStringToPartner = "Rider Found"
+                partnerRelativePosition = "Tap to Pair (\(count) nearby)"
             } else if let lastCoord = radioManager.lastKnownPartnerCoordinate,
                       let lastFeet = locationManager.distanceToCoordinateInFeet(lastCoord) {
                 distanceStringToPartner = String(format: "Lost • %.0f ft", lastFeet)
-                partnerRelativePosition = "Signal Dropped"
+                partnerRelativePosition = "Tap to Reconnect"
             } else {
-                let count = radioManager.discoveredRiders.count
                 distanceStringToPartner = "Solo Mode"
-                partnerRelativePosition = count > 0 ? "\(count) rider\(count == 1 ? "" : "s") nearby" : "Tap to Pair Rider"
+                partnerRelativePosition = "Tap to Pair Rider"
             }
             return
         }
@@ -412,15 +415,19 @@ extension BikeSyncViewModel: MultipeerRadioDelegate {
     public func radioManager(_ manager: MultipeerRadioManager, didChangeState state: MCSessionState, peerName: String?) {
         if state == .connected, let name = peerName {
             locationManager.resetDGPSCalibration()
-            showToast("Paired with \(name)")
+            locationManager.setBLEProximityRangingActive(!manager.isVirtualPartnerActive)
+            showToast("Paired with \(name) ✅")
             if !navManager.ridePlanStops.isEmpty || navManager.currentDestination != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                     self?.shareCurrentRidePlanWithPartner()
                 }
             }
         } else if state == .notConnected {
+            locationManager.setBLEProximityRangingActive(false)
             locationManager.resetDGPSCalibration()
-            showToast("Partner Disconnected")
+            if let name = peerName {
+                showToast("\(name) Disconnected")
+            }
         }
     }
     

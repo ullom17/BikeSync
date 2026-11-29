@@ -53,9 +53,14 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     // Dedicated high-priority background queue so AVAudioSession / AVAudioEngine NEVER block the main UI thread
     private let audioQueue = DispatchQueue(label: "com.bikesync.audioEngineQueue", qos: .userInteractive)
     
-    private var audioEngine: AVAudioEngine?
+    // Output-only Playback Engine (NEVER touches .inputNode so iOS Mic Indicator stays OFF when idle!)
+    private var playbackEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
-    private var isEngineReady = false
+    private var isPlaybackReady = false
+    
+    // On-Demand Microphone Capture Engine (ONLY runs while PTT is held or Open Mic is toggled ON!)
+    private var captureEngine: AVAudioEngine?
+    private var isMicHardwareActive = false
     
     // Fast lock-free flags read by the real-time audio thread
     private var isCapturingFlag: Bool = false
@@ -94,29 +99,75 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         hapticRigid.prepare()
         hapticSoft.prepare()
         
-        // Pre-synthesize the walkie-talkie chirp buffers in memory (takes < 0.2ms, zero runtime cost)
+        // Pre-synthesize walkie-talkie chirp buffers in memory (takes < 0.2ms, zero runtime cost)
         cachedRisingChirp = Self.makeChirpBuffer(format: playbackFormat, rising: true)
         cachedFallingChirp = Self.makeChirpBuffer(format: playbackFormat, rising: false)
         
         monitorAudioRouteChanges()
         
-        // Request permission and pre-warm the audio engine asynchronously on the background audioQueue!
+        // Start in Playback-Only mode so the orange iOS Microphone Warning Icon is OFF at launch!
+        audioQueue.async { [weak self] in
+            self?.ensurePlaybackEngineOnQueue()
+        }
+        
         AVAudioApplication.requestRecordPermission { [weak self] granted in
             guard let self = self else { return }
             DispatchQueue.main.async {
                 self.micPermissionGranted = granted
             }
-            if granted {
-                self.audioQueue.async {
-                    self.configureAndStartEngineOnBackgroundQueue()
-                }
-            }
         }
     }
     
-    // MARK: - Background Audio Engine Setup (Zero Main-Thread Blocking)
-    private func configureAndStartEngineOnBackgroundQueue() {
-        guard !isEngineReady else { return }
+    // MARK: - Playback-Only Engine (Zero Microphone Usage When Idle)
+    private func ensurePlaybackEngineOnQueue() {
+        if isPlaybackReady, let engine = playbackEngine, engine.isRunning {
+            return
+        }
+        
+        let session = AVAudioSession.sharedInstance()
+        do {
+            if isMicHardwareActive {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers]
+                )
+            } else {
+                // Playback-only category guarantees the orange iOS Mic Warning Icon is OFF when not talking
+                try session.setCategory(
+                    .playback,
+                    mode: .default,
+                    options: [.mixWithOthers]
+                )
+            }
+            try session.setPreferredIOBufferDuration(0.02)
+            try session.setActive(true)
+        } catch {
+            logger.error("AVAudioSession playback setup error: \(error.localizedDescription)")
+        }
+        
+        updateRouteDescriptionOnMain()
+        
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
+        
+        engine.prepare()
+        do {
+            try engine.start()
+            player.play()
+            self.playbackEngine = engine
+            self.playerNode = player
+            self.isPlaybackReady = true
+        } catch {
+            logger.error("Playback AVAudioEngine start error: \(error.localizedDescription)")
+        }
+    }
+    
+    // MARK: - On-Demand Microphone Capture Engine (Active ONLY During PTT or Open Mic)
+    private func startMicCaptureOnQueue() {
+        guard !isMicHardwareActive else { return }
         
         let session = AVAudioSession.sharedInstance()
         do {
@@ -127,41 +178,85 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             )
             try session.setPreferredSampleRate(48000.0)
             try session.setPreferredIOBufferDuration(0.02)
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            try session.setActive(true)
         } catch {
-            logger.error("AVAudioSession setup error: \(error.localizedDescription)")
+            logger.error("AVAudioSession playAndRecord switch error: \(error.localizedDescription)")
+        }
+        
+        // Ensure playback engine stays running after category switch
+        if let pbEngine = playbackEngine, !pbEngine.isRunning {
+            try? pbEngine.start()
+            playerNode?.play()
+        } else if !isPlaybackReady {
+            isMicHardwareActive = true
+            ensurePlaybackEngineOnQueue()
+        }
+        
+        let capEngine = AVAudioEngine()
+        let inputNode = capEngine.inputNode
+        let hwFormat = inputNode.inputFormat(forBus: 0)
+        
+        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
+            logger.error("Invalid microphone input format")
+            return
+        }
+        
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, _ in
+            guard let self = self, self.isCapturingFlag else { return }
+            self.processCapturedBuffer(buffer, hardwareSampleRate: hwFormat.sampleRate)
+        }
+        
+        capEngine.prepare()
+        do {
+            try capEngine.start()
+            self.captureEngine = capEngine
+            self.isMicHardwareActive = true
+            updateRouteDescriptionOnMain()
+            logger.info("On-demand microphone capture started (PTT / Open Mic active).")
+        } catch {
+            logger.error("Failed to start captureEngine: \(error.localizedDescription)")
+        }
+    }
+    
+    private func stopMicCaptureOnQueue() {
+        guard isMicHardwareActive else { return }
+        isMicHardwareActive = false
+        
+        if let capEngine = captureEngine {
+            capEngine.inputNode.removeTap(onBus: 0)
+            capEngine.stop()
+        }
+        captureEngine = nil
+        
+        // Switch AVAudioSession back to .playback so iOS immediately turns OFF the orange Mic Warning Indicator!
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(
+                .playback,
+                mode: .default,
+                options: [.mixWithOthers]
+            )
+            try session.setActive(true)
+        } catch {
+            logger.error("AVAudioSession restore to playback error: \(error.localizedDescription)")
+        }
+        
+        // Ensure playback engine continues smoothly for chirps / incoming partner audio
+        if let pbEngine = playbackEngine {
+            if !pbEngine.isRunning {
+                try? pbEngine.start()
+            }
+            if let player = playerNode, !player.isPlaying {
+                player.play()
+            }
+        } else {
+            isPlaybackReady = false
+            ensurePlaybackEngineOnQueue()
         }
         
         updateRouteDescriptionOnMain()
-        
-        let engine = AVAudioEngine()
-        let player = AVAudioPlayerNode()
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
-        
-        // Access inputNode BEFORE engine.start() so CoreAudio configures full-duplex I/O in one single pass
-        let inputNode = engine.inputNode
-        let hwFormat = inputNode.inputFormat(forBus: 0)
-        
-        if hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 {
-            inputNode.removeTap(onBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, _ in
-                guard let self = self, self.isCapturingFlag else { return }
-                self.processCapturedBuffer(buffer, hardwareSampleRate: hwFormat.sampleRate)
-            }
-        }
-        
-        engine.prepare()
-        do {
-            try engine.start()
-            player.play()
-            self.audioEngine = engine
-            self.playerNode = player
-            self.isEngineReady = true
-            logger.info("Pre-warmed AVAudioEngine running cleanly on background queue.")
-        } catch {
-            logger.error("AVAudioEngine start error: \(error.localizedDescription)")
-        }
+        logger.info("On-demand microphone capture stopped — iOS mic indicator turned OFF.")
     }
     
     // MARK: - Instant Zero-Latency UI Actions
@@ -173,11 +268,21 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         isCapturingFlag = enabled || isPTTFlag
         
         if enabled {
-            scheduleChirpAsync(rising: true)
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.startMicCaptureOnQueue()
+                self.playChirpOnAudioQueue(rising: true)
+            }
         } else {
-            scheduleChirpAsync(rising: false)
             isVoiceGateOpen = false
             resetVisualizer()
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                if !self.isPTTFlag {
+                    self.stopMicCaptureOnQueue()
+                }
+                self.playChirpOnAudioQueue(rising: false)
+            }
         }
     }
     
@@ -191,11 +296,9 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            if !self.isEngineReady {
-                self.configureAndStartEngineOnBackgroundQueue()
-            }
             self.recordedPTTFloats.removeAll(keepingCapacity: true)
             self.recordedNetworkChunks.removeAll(keepingCapacity: true)
+            self.startMicCaptureOnQueue()
             // Suppress mic for 90ms while rising chirp plays so the mic never records the chirp tone
             self.suppressMicCaptureUntil = Date().timeIntervalSince1970 + 0.09
             self.playChirpOnAudioQueue(rising: true)
@@ -218,6 +321,12 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             guard let self = self else { return }
             self.isPTTFlag = false
             self.isCapturingFlag = self.isOpenMicFlag
+            
+            // Immediately release the microphone hardware if Open Mic is not active!
+            if !self.isOpenMicFlag {
+                self.stopMicCaptureOnQueue()
+            }
+            
             self.suppressMicCaptureUntil = Date().timeIntervalSince1970 + 0.09
             self.playChirpOnAudioQueue(rising: false)
             
@@ -243,14 +352,12 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    /// Dedicated 1-Tap Audio System Test (Plays a crystal-clear HD test tone + voice prompt to verify headset/speaker volume)
+    /// Dedicated 1-Tap Audio System Test (Plays a crystal-clear HD test tone to verify headset/speaker volume without opening the mic)
     public func runQuickSpeakerAndHeadsetTest() {
         hapticRigid.impactOccurred()
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            if !self.isEngineReady {
-                self.configureAndStartEngineOnBackgroundQueue()
-            }
+            self.ensurePlaybackEngineOnQueue()
             self.playChirpOnAudioQueue(rising: true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 self.scheduleChirpAsync(rising: false)
@@ -357,11 +464,9 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     public func playIncomingAudio(data: Data) {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            if !self.isEngineReady {
-                self.configureAndStartEngineOnBackgroundQueue()
-            }
+            self.ensurePlaybackEngineOnQueue()
             guard let playerNode = self.playerNode,
-                  let engine = self.audioEngine,
+                  let engine = self.playbackEngine,
                   engine.isRunning else { return }
             
             let frameCount = UInt32(data.count / 2)
@@ -465,12 +570,10 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     public func playContiguousFloatSamples(_ samples: [Float], completion: @escaping () -> Void) {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            if !self.isEngineReady {
-                self.configureAndStartEngineOnBackgroundQueue()
-            }
+            self.ensurePlaybackEngineOnQueue()
             guard !samples.isEmpty,
                   let playerNode = self.playerNode,
-                  let engine = self.audioEngine,
+                  let engine = self.playbackEngine,
                   engine.isRunning else {
                 DispatchQueue.main.async { completion() }
                 return
@@ -534,11 +637,9 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     
     private func playChirpOnAudioQueue(rising: Bool) {
         guard AppSettingsManager.shared.walkieChirpEnabled else { return }
-        if !isEngineReady {
-            configureAndStartEngineOnBackgroundQueue()
-        }
+        ensurePlaybackEngineOnQueue()
         guard let playerNode = self.playerNode,
-              let engine = self.audioEngine,
+              let engine = self.playbackEngine,
               engine.isRunning,
               let chirpBuffer = rising ? cachedRisingChirp : cachedFallingChirp else { return }
         
@@ -598,7 +699,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     
     @objc private func handleRouteChange(notification: Notification) {
         // ONLY react when a physical headset/Bluetooth device is newly connected or disconnected!
-        // Ignoring .categoryChange and .routeConfigurationChange prevents infinite engine restart loops!
         guard let userInfo = notification.userInfo,
               let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
@@ -610,11 +710,17 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
         
         audioQueue.async { [weak self] in
-            guard let self = self, self.isEngineReady else { return }
-            self.audioEngine?.inputNode.removeTap(onBus: 0)
-            self.audioEngine?.stop()
-            self.isEngineReady = false
-            self.configureAndStartEngineOnBackgroundQueue()
+            guard let self = self else { return }
+            self.playbackEngine?.stop()
+            self.isPlaybackReady = false
+            self.ensurePlaybackEngineOnQueue()
+            if self.isMicHardwareActive {
+                self.isMicHardwareActive = false
+                self.captureEngine?.inputNode.removeTap(onBus: 0)
+                self.captureEngine?.stop()
+                self.captureEngine = nil
+                self.startMicCaptureOnQueue()
+            }
         }
     }
     

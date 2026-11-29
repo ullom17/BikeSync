@@ -190,9 +190,13 @@ public struct MainDashboardView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $vm.isPairingSheetPresented) {
-            PairingAndAudioSheet(vm: vm)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+            PairingAndAudioSheet(
+                vm: vm,
+                radioManager: vm.radioManager,
+                audioManager: vm.audioManager
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $vm.isSettingsSheetPresented) {
             SettingsAndGarageSheet(vm: vm)
@@ -2151,6 +2155,8 @@ struct DestinationSearchSheet: View {
 // MARK: - 👥 PARTNER PAIRING, SAVED PARTNERS & INTERCOM HUB SHEET
 struct PairingAndAudioSheet: View {
     @ObservedObject var vm: BikeSyncViewModel
+    @ObservedObject var radioManager: MultipeerRadioManager
+    @ObservedObject var audioManager: AudioIntercomManager
     @Environment(\.dismiss) private var dismiss
     @State private var editedName: String = ""
     
@@ -2160,30 +2166,42 @@ struct PairingAndAudioSheet: View {
                 // 1. Current Connection Status
                 Section("Current Pairing Status") {
                     HStack(spacing: 12) {
-                        Circle()
-                            .fill(vm.radioManager.isPaired ? CockpitTheme.neonGreen : Color.orange)
-                            .frame(width: 12, height: 12)
+                        if radioManager.connectionState == .connecting {
+                            ProgressView()
+                                .tint(CockpitTheme.neonCyan)
+                        } else {
+                            Circle()
+                                .fill(radioManager.isPaired ? CockpitTheme.neonGreen : Color.orange)
+                                .frame(width: 12, height: 12)
+                        }
                         
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(vm.radioManager.isPaired ? "Paired with \(vm.radioManager.connectedPartnerName ?? "Partner")" : "Riding Solo (Not Paired)")
-                                .font(.system(size: 16, weight: .bold))
-                            Text(vm.radioManager.isPaired ? "Live voice intercom, radar & route sync active" : "All map, navigation, and ride metrics work solo")
+                            Text(
+                                radioManager.isPaired
+                                ? "Paired with \(radioManager.connectedPartnerName ?? "Partner")"
+                                : (radioManager.connectionState == .connecting
+                                   ? "Linking with \(radioManager.connectedPartnerName ?? "Partner")..."
+                                   : "Riding Solo (Not Paired)")
+                            )
+                            .font(.system(size: 16, weight: .bold))
+                            
+                            Text(radioManager.pairingStatusMessage)
                                 .font(.system(size: 12))
-                                .foregroundColor(.secondary)
+                                .foregroundColor(radioManager.isPaired ? CockpitTheme.neonGreen : .secondary)
                         }
                         
                         Spacer()
                         
-                        if vm.radioManager.isPaired {
+                        if radioManager.isPaired {
                             Button("Unpair") {
-                                vm.radioManager.disconnectPartner()
+                                radioManager.disconnectPartner()
                             }
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(CockpitTheme.neonCoral)
                         }
                     }
                     
-                    if vm.radioManager.isPaired {
+                    if radioManager.isPaired {
                         Button {
                             vm.calibrateSideBySideZeroDistance()
                             dismiss()
@@ -2205,7 +2223,7 @@ struct PairingAndAudioSheet: View {
                 }
                 
                 // 2. Quick Tactical Pings (When Paired)
-                if vm.radioManager.isPaired {
+                if radioManager.isPaired {
                     Section("Send Quick Alert Ping to Partner") {
                         ForEach(QuickAlertPing.allCases) { ping in
                             Button {
@@ -2221,20 +2239,20 @@ struct PairingAndAudioSheet: View {
                 }
                 
                 // 3. Incoming Invitation Alert
-                if let invite = vm.radioManager.pendingInvitation {
+                if let invite = radioManager.pendingInvitation {
                     Section("Incoming Pairing Request") {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("\(invite.peerID.displayName) wants to pair with you")
                                 .font(.system(size: 15, weight: .bold))
                             HStack(spacing: 12) {
                                 Button("Accept & Pair") {
-                                    vm.radioManager.respondToInvitation(accept: true)
+                                    radioManager.respondToInvitation(accept: true)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.green)
                                 
                                 Button("Decline") {
-                                    vm.radioManager.respondToInvitation(accept: false)
+                                    radioManager.respondToInvitation(accept: false)
                                 }
                                 .buttonStyle(.bordered)
                             }
@@ -2244,21 +2262,21 @@ struct PairingAndAudioSheet: View {
                 }
                 
                 // 4. Select Nearby Cyclist to Pair With
-                Section("Nearby Cyclists (Tap to Pair)") {
-                    if vm.radioManager.discoveredRiders.isEmpty {
+                Section {
+                    if radioManager.discoveredRiders.isEmpty {
                         HStack(spacing: 12) {
                             ProgressView()
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Scanning for nearby cyclists...")
                                     .font(.system(size: 14, weight: .medium))
-                                Text("Open BikeSync on your partner's iPhone within 100 ft")
+                                Text("Make sure BikeSync is open on both phones & both have the latest version installed")
                                     .font(.system(size: 12))
                                     .foregroundColor(.secondary)
                             }
                         }
                         .padding(.vertical, 4)
                     } else {
-                        ForEach(vm.radioManager.discoveredRiders) { rider in
+                        ForEach(radioManager.discoveredRiders) { rider in
                             HStack {
                                 Image(systemName: "bicycle.circle.fill")
                                     .font(.system(size: 26))
@@ -2267,40 +2285,61 @@ struct PairingAndAudioSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(rider.riderName)
                                         .font(.system(size: 16, weight: .bold))
-                                    Text("In Radio Range • Ready to Pair")
-                                        .font(.system(size: 12))
-                                        .foregroundColor(CockpitTheme.neonGreen)
+                                    Text(
+                                        radioManager.connectedPeer == rider.peerID && radioManager.isPaired
+                                        ? "Connected ✅"
+                                        : (radioManager.connectionState == .connecting
+                                           ? "Handshaking..."
+                                           : "In Radio Range • Tap Pair on ONE Phone")
+                                    )
+                                    .font(.system(size: 12))
+                                    .foregroundColor(CockpitTheme.neonGreen)
                                 }
                                 
                                 Spacer()
                                 
                                 Button(action: {
-                                    vm.radioManager.connectToRider(rider)
-                                    dismiss()
+                                    radioManager.connectToRider(rider)
                                 }) {
-                                    Text(vm.radioManager.connectedPeer == rider.peerID ? "Connected" : "Pair")
-                                        .font(.system(size: 13, weight: .bold))
-                                        .foregroundColor(.black)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 7)
-                                        .background(Capsule().fill(CockpitTheme.neonGreen))
+                                    Text(
+                                        radioManager.connectedPeer == rider.peerID && radioManager.isPaired
+                                        ? "Paired ✓"
+                                        : (radioManager.connectionState == .connecting ? "Linking..." : "Pair")
+                                    )
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.black)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        Capsule().fill(
+                                            radioManager.connectedPeer == rider.peerID && radioManager.isPaired
+                                            ? CockpitTheme.neonCyan
+                                            : CockpitTheme.neonGreen
+                                        )
+                                    )
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
                     
                     Button(action: {
-                        vm.radioManager.rescanForRiders()
+                        radioManager.rescanForRiders()
                     }) {
-                        Label("Refresh Radar Scan", systemImage: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .semibold))
+                        Label("Reset Radio & Refresh Radar Scan", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(CockpitTheme.neonCyan)
                     }
+                } header: {
+                    Text("Nearby Cyclists (Tap Pair on ONE Phone)")
+                } footer: {
+                    Text("Tip: Only tap Pair on ONE phone — the other phone automatically accepts within 1–2 seconds.")
                 }
                 
                 // 5. Saved Trusted Partners
-                if !vm.radioManager.savedPartners.isEmpty {
+                if !radioManager.savedPartners.isEmpty {
                     Section {
-                        ForEach(vm.radioManager.savedPartners) { partner in
+                        ForEach(radioManager.savedPartners) { partner in
                             HStack {
                                 Image(systemName: "person.badge.shield.checkmark.fill")
                                     .foregroundColor(CockpitTheme.neonGreen)
@@ -2314,7 +2353,7 @@ struct PairingAndAudioSheet: View {
                                 Spacer()
                                 Toggle("Auto", isOn: Binding(
                                     get: { partner.autoReconnect },
-                                    set: { _ in vm.radioManager.toggleAutoReconnect(for: partner) }
+                                    set: { _ in radioManager.toggleAutoReconnect(for: partner) }
                                 ))
                                 .labelsHidden()
                             }
@@ -2329,16 +2368,16 @@ struct PairingAndAudioSheet: View {
                     HStack {
                         Label("Bluetooth Headset Output", systemImage: "airpodspro")
                         Spacer()
-                        Text(vm.audioManager.audioRouteDescription)
+                        Text(audioManager.audioRouteDescription)
                             .font(.system(size: 13))
                             .foregroundColor(.secondary)
                         BluetoothAudioRoutePicker()
                             .frame(width: 34, height: 34)
                     }
                     
-                    if !vm.radioManager.isVirtualPartnerActive {
+                    if !radioManager.isVirtualPartnerActive {
                         Button(action: {
-                            vm.radioManager.startVirtualPartner(around: vm.locationManager.effectiveCoordinate)
+                            radioManager.startVirtualPartner(around: vm.locationManager.effectiveCoordinate)
                             dismiss()
                         }) {
                             HStack {
@@ -2356,12 +2395,12 @@ struct PairingAndAudioSheet: View {
                         }
                     } else {
                         Button("Disconnect Virtual Partner") {
-                            vm.radioManager.stopVirtualPartner()
+                            radioManager.stopVirtualPartner()
                         }
                         .foregroundColor(CockpitTheme.neonCoral)
                     }
                     
-                    Toggle("Mic Loopback Test (Hear Yourself in Headset)", isOn: $vm.audioManager.isLoopbackTestEnabled)
+                    Toggle("Mic Loopback Test (Hear Yourself in Headset)", isOn: $audioManager.isLoopbackTestEnabled)
                         .font(.system(size: 14, weight: .medium))
                 }
                 
@@ -2371,18 +2410,18 @@ struct PairingAndAudioSheet: View {
                         TextField("Your Name (e.g. Jordan)", text: $editedName)
                             .submitLabel(.done)
                             .onSubmit {
-                                vm.radioManager.updateRiderName(editedName)
+                                radioManager.updateRiderName(editedName)
                             }
                         
-                        if editedName != vm.radioManager.myRiderName && !editedName.isEmpty {
+                        if editedName != radioManager.myRiderName && !editedName.isEmpty {
                             Button("Save") {
-                                vm.radioManager.updateRiderName(editedName)
+                                radioManager.updateRiderName(editedName)
                             }
                             .font(.system(size: 13, weight: .bold))
                         }
                     }
                     
-                    Toggle("Auto-Accept Partner Requests", isOn: $vm.radioManager.autoAcceptInvitations)
+                    Toggle("Auto-Accept Partner Requests", isOn: $radioManager.autoAcceptInvitations)
                         .font(.system(size: 14))
                 }
             }
@@ -2391,15 +2430,15 @@ struct PairingAndAudioSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
-                        if !editedName.isEmpty && editedName != vm.radioManager.myRiderName {
-                            vm.radioManager.updateRiderName(editedName)
+                        if !editedName.isEmpty && editedName != radioManager.myRiderName {
+                            radioManager.updateRiderName(editedName)
                         }
                         dismiss()
                     }
                 }
             }
             .onAppear {
-                editedName = vm.radioManager.myRiderName
+                editedName = radioManager.myRiderName
             }
         }
     }
