@@ -7,15 +7,15 @@ on:
 
 jobs:
   build-unsigned-ipa:
-    runs-on: macos-13
+    runs-on: macos-latest
     timeout-minutes: 25
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode Version
-        run: sudo xcode-select -switch /Applications/Xcode_15.2.app || true
+      - name: Verify Xcode Version
+        run: xcodebuild -version
 
       - name: Install XcodeGen
         run: brew install xcodegen
