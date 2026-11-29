@@ -8,8 +8,17 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     @Published public private(set) var userLocation: CLLocation?
     @Published public private(set) var userHeading: CLHeading?
     @Published public private(set) var currentSpeedMph: Double = 0.0
+    @Published public private(set) var currentAltitudeFeet: Double = 0.0
+    @Published public private(set) var cardinalHeading: String = "N"
+    @Published public private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
+    @Published public private(set) var gpsAccuracyFeet: Double = 0.0
     
     private let locationManager = CLLocationManager()
+    
+    /// Fallback coordinate (e.g., Denver/US center) used only if user searches indoors before GPS locks
+    public var effectiveCoordinate: CLLocationCoordinate2D {
+        userLocation?.coordinate ?? CLLocationCoordinate2D(latitude: 39.7392, longitude: -104.9903)
+    }
     
     public override init() {
         super.init()
@@ -18,10 +27,19 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         locationManager.distanceFilter = 1.0
         locationManager.activityType = .fitness
         locationManager.pausesLocationUpdatesAutomatically = false
+        authorizationStatus = locationManager.authorizationStatus
     }
     
     public func requestPermissions() {
-        locationManager.requestWhenInUseAuthorization()
+        let status = locationManager.authorizationStatus
+        if status == .notDetermined {
+            locationManager.requestWhenInUseAuthorization()
+        } else if status == .authorizedWhenInUse || status == .authorizedAlways {
+            startTracking()
+        }
+    }
+    
+    private func startTracking() {
         locationManager.startUpdatingLocation()
         if CLLocationManager.headingAvailable() {
             locationManager.startUpdatingHeading()
@@ -29,11 +47,11 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     }
     
     public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        let status = manager.authorizationStatus
-        if status == .authorizedWhenInUse || status == .authorizedAlways {
-            // Enable background updates once authorized
-            manager.allowsBackgroundLocationUpdates = true
-            manager.startUpdatingLocation()
+        DispatchQueue.main.async {
+            self.authorizationStatus = manager.authorizationStatus
+            if manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways {
+                self.startTracking()
+            }
         }
     }
     
@@ -43,27 +61,45 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
             self.userLocation = location
             let speedMps = max(0, location.speed)
             self.currentSpeedMph = speedMps * 2.23694
+            self.currentAltitudeFeet = location.altitude * 3.28084
+            self.gpsAccuracyFeet = max(0, location.horizontalAccuracy * 3.28084)
+            
+            if self.userHeading == nil && location.course >= 0 {
+                self.cardinalHeading = Self.cardinalDirection(from: location.course)
+            }
         }
     }
     
     public func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
         DispatchQueue.main.async {
             self.userHeading = newHeading
+            let heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+            if heading >= 0 {
+                self.cardinalHeading = Self.cardinalDirection(from: heading)
+            }
         }
     }
     
+    public var currentHeadingDegrees: Double {
+        if let th = userHeading?.trueHeading, th >= 0 { return th }
+        if let mh = userHeading?.magneticHeading, mh >= 0 { return mh }
+        if let course = userLocation?.course, course >= 0 { return course }
+        return 0.0
+    }
+    
     public func distanceToPartnerInFeet(_ partnerCoord: CLLocationCoordinate2D) -> Double? {
-        guard let myLoc = userLocation else { return nil }
+        let baseCoord = effectiveCoordinate
+        let myLoc = CLLocation(latitude: baseCoord.latitude, longitude: baseCoord.longitude)
         let partnerLoc = CLLocation(latitude: partnerCoord.latitude, longitude: partnerCoord.longitude)
         let meters = myLoc.distance(from: partnerLoc)
         return meters * 3.28084
     }
     
     public func bearingToPartner(_ partnerCoord: CLLocationCoordinate2D) -> Double? {
-        guard let myLoc = userLocation else { return nil }
+        let myCoord = effectiveCoordinate
         
-        let lat1 = myLoc.coordinate.latitude.toRadians()
-        let lon1 = myLoc.coordinate.longitude.toRadians()
+        let lat1 = myCoord.latitude.toRadians()
+        let lon1 = myCoord.longitude.toRadians()
         let lat2 = partnerCoord.latitude.toRadians()
         let lon2 = partnerCoord.longitude.toRadians()
         
@@ -79,12 +115,16 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     
     public func relativeAngleToPartner(_ partnerCoord: CLLocationCoordinate2D) -> Double? {
         guard let absoluteBearing = bearingToPartner(partnerCoord) else { return nil }
-        let myHeading = userHeading?.trueHeading ?? userLocation?.course ?? 0.0
-        guard myHeading >= 0 else { return absoluteBearing }
-        
+        let myHeading = currentHeadingDegrees
         var relative = absoluteBearing - myHeading
         if relative < 0 { relative += 360 }
         return relative
+    }
+    
+    private static func cardinalDirection(from degrees: Double) -> String {
+        let directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+        let index = Int((degrees + 22.5) / 45.0) & 7
+        return directions[index]
     }
 }
 

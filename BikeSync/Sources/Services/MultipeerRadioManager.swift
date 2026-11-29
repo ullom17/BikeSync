@@ -2,12 +2,26 @@ import Foundation
 import MultipeerConnectivity
 import CoreLocation
 import AVFoundation
+import UIKit
 import OSLog
 
 private let logger = Logger(subsystem: "com.bikesync.app", category: "MultipeerRadioManager")
 
+public struct DiscoveredRider: Identifiable, Equatable {
+    public var id: String { peerID.displayName }
+    public let peerID: MCPeerID
+    public let riderName: String
+    public let discoveredAt: Date
+}
+
+public struct PendingInvitation: Identifiable {
+    public let id = UUID()
+    public let peerID: MCPeerID
+    public let handler: (Bool, MCSession?) -> Void
+}
+
 public protocol MultipeerRadioDelegate: AnyObject {
-    func radioManager(_ manager: MultipeerRadioManager, didChangeState state: MCSessionState, peerID: MCPeerID)
+    func radioManager(_ manager: MultipeerRadioManager, didChangeState state: MCSessionState, peerName: String?)
     func radioManager(_ manager: MultipeerRadioManager, didReceiveTelemetry telemetry: PartnerState)
     func radioManager(_ manager: MultipeerRadioManager, didReceiveAudioData data: Data)
     func radioManager(_ manager: MultipeerRadioManager, didReceiveSyncedDestination destination: NavDestination)
@@ -17,30 +31,67 @@ public protocol MultipeerRadioDelegate: AnyObject {
 
 public final class MultipeerRadioManager: NSObject, ObservableObject {
     public static let serviceType = "bikesync"
+    private let riderNameKey = "com.bikesync.riderName"
     
+    @Published public var myRiderName: String {
+        didSet {
+            UserDefaults.standard.set(myRiderName, forKey: riderNameKey)
+        }
+    }
+    
+    @Published public private(set) var discoveredRiders: [DiscoveredRider] = []
     @Published public private(set) var connectedPeer: MCPeerID?
+    @Published public private(set) var connectedPartnerName: String?
     @Published public private(set) var connectionState: MCSessionState = .notConnected
     @Published public private(set) var partnerTelemetry: PartnerState?
     @Published public private(set) var lastKnownPartnerCoordinate: CLLocationCoordinate2D?
     @Published public private(set) var lastKnownPartnerDistanceFeet: Double?
+    @Published public var pendingInvitation: PendingInvitation?
+    @Published public var autoAcceptInvitations: Bool = true
+    @Published public private(set) var isVirtualPartnerActive: Bool = false
     
     public weak var delegate: MultipeerRadioDelegate?
     
-    private let myPeerID: MCPeerID
+    private var myPeerID: MCPeerID!
     private var session: MCSession!
     private var advertiser: MCNearbyServiceAdvertiser!
     private var browser: MCNearbyServiceBrowser!
     
     private let speechSynthesizer = AVSpeechSynthesizer()
+    private var virtualPartnerTimer: Timer?
+    private var virtualPartnerAngle: Double = 0.0
     
-    public init(displayName: String = UIDevice.current.name) {
-        self.myPeerID = MCPeerID(displayName: displayName)
+    public var isPaired: Bool {
+        connectionState == .connected || isVirtualPartnerActive
+    }
+    
+    public override init() {
+        let savedName = UserDefaults.standard.string(forKey: riderNameKey)
+        let defaultName: String
+        if let saved = savedName, !saved.trimmingCharacters(in: .whitespaces).isEmpty {
+            defaultName = saved
+        } else {
+            let suffix = Int.random(in: 10...99)
+            defaultName = "Rider #\(suffix)"
+        }
+        self.myRiderName = defaultName
         super.init()
+        
+        setupMultipeerSession(withName: defaultName)
+    }
+    
+    private func setupMultipeerSession(withName name: String) {
+        let safeName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cyclist" : name
+        self.myPeerID = MCPeerID(displayName: safeName)
         
         self.session = MCSession(peer: myPeerID, securityIdentity: nil, encryptionPreference: .none)
         self.session.delegate = self
         
-        self.advertiser = MCNearbyServiceAdvertiser(peer: myPeerID, discoveryInfo: nil, serviceType: Self.serviceType)
+        self.advertiser = MCNearbyServiceAdvertiser(
+            peer: myPeerID,
+            discoveryInfo: ["riderName": safeName],
+            serviceType: Self.serviceType
+        )
         self.advertiser.delegate = self
         
         self.browser = MCNearbyServiceBrowser(peer: myPeerID, serviceType: Self.serviceType)
@@ -49,19 +100,149 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         startServices()
     }
     
+    public func updateRiderName(_ newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != myRiderName else { return }
+        stopServices()
+        myRiderName = trimmed
+        discoveredRiders.removeAll()
+        setupMultipeerSession(withName: trimmed)
+    }
+    
     public func startServices() {
-        advertiser.startAdvertisingPeer()
-        browser.startBrowsingForPeers()
-        logger.info("Multipeer radio started.")
+        advertiser?.startAdvertisingPeer()
+        browser?.startBrowsingForPeers()
+        logger.info("Multipeer radio advertising & scanning as \(self.myRiderName)")
     }
     
     public func stopServices() {
-        advertiser.stopAdvertisingPeer()
-        browser.stopBrowsingForPeers()
-        session.disconnect()
+        advertiser?.stopAdvertisingPeer()
+        browser?.stopBrowsingForPeers()
+        session?.disconnect()
     }
     
+    public func rescanForRiders() {
+        discoveredRiders.removeAll()
+        browser?.stopBrowsingForPeers()
+        advertiser?.stopAdvertisingPeer()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.startServices()
+        }
+    }
+    
+    /// Explicitly invite a selected rider from the Pairing UI
+    public func connectToRider(_ rider: DiscoveredRider) {
+        if isVirtualPartnerActive {
+            stopVirtualPartner()
+        }
+        DispatchQueue.main.async {
+            self.connectionState = .connecting
+            self.connectedPartnerName = rider.riderName
+        }
+        browser.invitePeer(rider.peerID, to: session, withContext: nil, timeout: 15)
+    }
+    
+    public func respondToInvitation(accept: Bool) {
+        guard let invite = pendingInvitation else { return }
+        if accept {
+            if isVirtualPartnerActive { stopVirtualPartner() }
+            connectionState = .connecting
+            connectedPartnerName = invite.peerID.displayName
+            invite.handler(true, session)
+        } else {
+            invite.handler(false, nil)
+        }
+        pendingInvitation = nil
+    }
+    
+    public func disconnectPartner() {
+        if isVirtualPartnerActive {
+            stopVirtualPartner()
+            return
+        }
+        session.disconnect()
+        DispatchQueue.main.async {
+            self.connectionState = .notConnected
+            self.connectedPeer = nil
+            self.connectedPartnerName = nil
+            self.partnerTelemetry = nil
+            self.lastKnownPartnerCoordinate = nil
+        }
+    }
+    
+    // MARK: - Virtual Partner (Solo Demo / Testing Mode)
+    public func startVirtualPartner(around baseCoordinate: CLLocationCoordinate2D) {
+        session.disconnect()
+        isVirtualPartnerActive = true
+        connectionState = .connected
+        connectedPartnerName = "Partner (Demo)"
+        speakAlert("Demo partner connected.")
+        
+        virtualPartnerAngle = 0.0
+        updateVirtualPartnerPosition(around: baseCoordinate)
+        
+        virtualPartnerTimer?.invalidate()
+        virtualPartnerTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self = self, self.isVirtualPartnerActive else { return }
+            self.virtualPartnerAngle += 0.25
+            let center = self.lastBaseCoord ?? baseCoordinate
+            self.updateVirtualPartnerPosition(around: center)
+        }
+    }
+    
+    private var lastBaseCoord: CLLocationCoordinate2D?
+    
+    private func updateVirtualPartnerPosition(around center: CLLocationCoordinate2D) {
+        lastBaseCoord = center
+        // Orbit ~45 to 85 feet behind/around the rider
+        let latOffset = 0.00018 * cos(virtualPartnerAngle)
+        let lonOffset = 0.00018 * sin(virtualPartnerAngle)
+        let coord = CLLocationCoordinate2D(latitude: center.latitude + latOffset, longitude: center.longitude + lonOffset)
+        let state = PartnerState(
+            riderName: "Partner (Demo)",
+            coordinate: coord,
+            altitude: 1600,
+            speedMph: 11.4 + sin(virtualPartnerAngle) * 1.8,
+            course: (virtualPartnerAngle.toDegrees()).truncatingRemainder(dividingBy: 360),
+            isTalking: false,
+            batteryLevel: 0.88
+        )
+        DispatchQueue.main.async {
+            self.partnerTelemetry = state
+            self.lastKnownPartnerCoordinate = coord
+            self.delegate?.radioManager(self, didReceiveTelemetry: state)
+        }
+    }
+    
+    public func stopVirtualPartner() {
+        virtualPartnerTimer?.invalidate()
+        virtualPartnerTimer = nil
+        isVirtualPartnerActive = false
+        connectionState = .notConnected
+        connectedPartnerName = nil
+        partnerTelemetry = nil
+        lastKnownPartnerCoordinate = nil
+    }
+    
+    public func setVirtualPartnerTalking(_ talking: Bool) {
+        guard isVirtualPartnerActive, let current = partnerTelemetry else { return }
+        let updated = PartnerState(
+            riderName: current.riderName,
+            coordinate: current.coordinate,
+            altitude: current.altitude,
+            speedMph: current.speedMph,
+            course: current.course,
+            isTalking: talking,
+            batteryLevel: current.batteryLevel
+        )
+        DispatchQueue.main.async {
+            self.partnerTelemetry = updated
+        }
+    }
+    
+    // MARK: - Broadcasting
     public func broadcastTelemetry(_ telemetry: PartnerState) {
+        lastBaseCoord = telemetry.coordinate
         guard !session.connectedPeers.isEmpty else { return }
         sendMessage(.telemetry(telemetry))
     }
@@ -98,7 +279,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         self.lastKnownPartnerDistanceFeet = feet
     }
     
-    private func speakAlert(_ text: String) {
+    public func speakAlert(_ text: String) {
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
         utterance.rate = 0.52
@@ -116,23 +297,24 @@ extension MultipeerRadioManager: MCSessionDelegate {
             
             if state == .connected {
                 self.connectedPeer = peerID
-                self.speakAlert("Partner connected.")
+                self.connectedPartnerName = peerID.displayName
+                self.speakAlert("Connected to \(peerID.displayName)")
             } else if state == .notConnected && previousState == .connected {
-                // Partner lost alert!
                 let lastCoord = self.partnerTelemetry?.coordinate
                 let lastDist = self.lastKnownPartnerDistanceFeet
                 self.lastKnownPartnerCoordinate = lastCoord
                 self.connectedPeer = nil
+                self.connectedPartnerName = nil
                 self.partnerTelemetry = nil
                 
-                var alertText = "Alert: Partner disconnected."
+                var alertText = "Partner disconnected."
                 if let dist = lastDist {
                     alertText += String(format: " Last seen %.0f feet away.", dist)
                 }
                 self.speakAlert(alertText)
                 self.delegate?.radioManagerDidLosePartner(self, lastCoordinate: lastCoord, lastDistanceFeet: lastDist)
             }
-            self.delegate?.radioManager(self, didChangeState: state, peerID: peerID)
+            self.delegate?.radioManager(self, didChangeState: state, peerName: peerID.displayName)
         }
     }
     
@@ -145,7 +327,7 @@ extension MultipeerRadioManager: MCSessionDelegate {
                     self.lastKnownPartnerCoordinate = telemetry.coordinate
                     self.delegate?.radioManager(self, didReceiveTelemetry: telemetry)
                 case .setDestination(let destination):
-                    self.speakAlert("New destination synced: \(destination.name)")
+                    self.speakAlert("Destination synced: \(destination.name)")
                     self.delegate?.radioManager(self, didReceiveSyncedDestination: destination)
                 case .clearDestination:
                     self.delegate?.radioManagerDidReceiveClearDestination(self)
@@ -166,15 +348,34 @@ extension MultipeerRadioManager: MCSessionDelegate {
 // MARK: - MCNearbyServiceAdvertiserDelegate
 extension MultipeerRadioManager: MCNearbyServiceAdvertiserDelegate {
     public func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peerID: MCPeerID, withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
-        invitationHandler(true, self.session)
+        DispatchQueue.main.async {
+            if self.autoAcceptInvitations {
+                if self.isVirtualPartnerActive { self.stopVirtualPartner() }
+                self.connectionState = .connecting
+                self.connectedPartnerName = peerID.displayName
+                invitationHandler(true, self.session)
+            } else {
+                self.pendingInvitation = PendingInvitation(peerID: peerID, handler: invitationHandler)
+            }
+        }
     }
 }
 
 // MARK: - MCNearbyServiceBrowserDelegate
 extension MultipeerRadioManager: MCNearbyServiceBrowserDelegate {
     public func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID, withDiscoveryInfo info: [String : String]?) {
-        browser.invitePeer(peerID, to: self.session, withContext: nil, timeout: 10)
+        let name = info?["riderName"] ?? peerID.displayName
+        let rider = DiscoveredRider(peerID: peerID, riderName: name, discoveredAt: Date())
+        DispatchQueue.main.async {
+            if !self.discoveredRiders.contains(where: { $0.peerID == peerID }) {
+                self.discoveredRiders.append(rider)
+            }
+        }
     }
     
-    public func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {}
+    public func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
+        DispatchQueue.main.async {
+            self.discoveredRiders.removeAll { $0.peerID == peerID }
+        }
+    }
 }

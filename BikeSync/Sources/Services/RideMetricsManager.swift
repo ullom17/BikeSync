@@ -1,6 +1,18 @@
 import Foundation
 import CoreLocation
-import Combine
+import UIKit
+
+public struct CompletedRideSummary: Identifiable {
+    public let id = UUID()
+    public let date: Date
+    public let distanceMiles: Double
+    public let movingTimeFormatted: String
+    public let elapsedTimeFormatted: String
+    public let averageSpeedMph: Double
+    public let maxSpeedMph: Double
+    public let elevationGainFeet: Double
+    public let caloriesBurned: Double
+}
 
 public final class RideMetricsManager: ObservableObject {
     @Published public private(set) var isRideActive: Bool = false
@@ -16,16 +28,19 @@ public final class RideMetricsManager: ObservableObject {
     @Published public private(set) var averageSpeedMph: Double = 0.0
     @Published public private(set) var elevationGainFeet: Double = 0.0
     @Published public private(set) var activeCalories: Double = 0.0
+    @Published public var lastRideSummary: CompletedRideSummary?
     
     private var timer: Timer?
     private var lastLocation: CLLocation?
     private var consecutiveSlowSeconds: Int = 0
+    private let haptic = UINotificationFeedbackGenerator()
     
-    private let autoPauseThresholdMph: Double = 1.8
+    private let autoPauseThresholdMph: Double = 1.5
     
     public init() {}
     
     public func startRide() {
+        haptic.notificationOccurred(.success)
         isRideActive = true
         isPaused = false
         isAutoPaused = false
@@ -37,24 +52,38 @@ public final class RideMetricsManager: ObservableObject {
         elevationGainFeet = 0.0
         activeCalories = 0.0
         lastLocation = nil
+        consecutiveSlowSeconds = 0
         
         startTimer()
     }
     
-    public func pauseRide() {
-        isPaused = true
-    }
-    
-    public func resumeRide() {
-        isPaused = false
+    public func togglePause() {
+        guard isRideActive else { return }
+        haptic.notificationOccurred(.warning)
+        isPaused.toggle()
     }
     
     public func stopRide() {
+        guard isRideActive else { return }
+        haptic.notificationOccurred(.success)
+        
+        let summary = CompletedRideSummary(
+            date: Date(),
+            distanceMiles: totalDistanceMiles,
+            movingTimeFormatted: formattedMovingTime,
+            elapsedTimeFormatted: formattedElapsedTime,
+            averageSpeedMph: averageSpeedMph,
+            maxSpeedMph: maxSpeedMph,
+            elevationGainFeet: elevationGainFeet,
+            caloriesBurned: activeCalories
+        )
+        
         isRideActive = false
         isPaused = false
         isAutoPaused = false
         timer?.invalidate()
         timer = nil
+        self.lastRideSummary = summary
     }
     
     private func startTimer() {
@@ -70,30 +99,29 @@ public final class RideMetricsManager: ObservableObject {
         
         if !isAutoPaused {
             movingSeconds += 1
-            if movingSeconds > 0 {
+            if movingSeconds > 0 && totalDistanceMiles > 0 {
                 averageSpeedMph = (totalDistanceMiles / Double(movingSeconds)) * 3600.0
             }
-            // Rough cycling calorie estimate: ~35-40 kcal per mile depending on speed
-            activeCalories = totalDistanceMiles * 38.0
+            // Cycling calorie burn estimate (~38 kcal/mile + baseline active effort)
+            activeCalories = (totalDistanceMiles * 38.0) + (Double(movingSeconds) * 0.08)
         }
     }
     
-    /// Feeds new GPS location from LocationManager
     public func processLocationUpdate(_ location: CLLocation) {
-        guard isRideActive, !isPaused else { return }
-        
         let speedMps = max(0, location.speed)
         let speedMph = speedMps * 2.23694
         self.currentSpeedMph = speedMph
+        
+        guard isRideActive, !isPaused else { return }
         
         if speedMph > maxSpeedMph {
             maxSpeedMph = speedMph
         }
         
-        // Auto-pause detection
-        if speedMph < autoPauseThresholdMph {
+        // Auto-pause only after rider has started moving at least once
+        if totalDistanceMiles > 0.01 && speedMph < autoPauseThresholdMph {
             consecutiveSlowSeconds += 1
-            if consecutiveSlowSeconds >= 4 && !isAutoPaused {
+            if consecutiveSlowSeconds >= 5 && !isAutoPaused {
                 isAutoPaused = true
             }
         } else {
@@ -103,16 +131,14 @@ public final class RideMetricsManager: ObservableObject {
             }
         }
         
-        // Distance and Elevation calculation
         if let last = lastLocation {
             let distanceMeters = location.distance(from: last)
-            // Filter GPS jitter (< 1.5m)
-            if distanceMeters > 1.5 && distanceMeters < 100 {
+            if distanceMeters > 1.5 && distanceMeters < 150 {
                 let distanceMiles = distanceMeters * 0.000621371
                 totalDistanceMiles += distanceMiles
                 
                 let altDiff = location.altitude - last.altitude
-                if altDiff > 0.5 {
+                if altDiff > 0.5 && altDiff < 30 {
                     elevationGainFeet += (altDiff * 3.28084)
                 }
             }
@@ -120,7 +146,6 @@ public final class RideMetricsManager: ObservableObject {
         lastLocation = location
     }
     
-    // Formatted helper strings
     public var formattedElapsedTime: String {
         formatSeconds(elapsedSeconds)
     }
