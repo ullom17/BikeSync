@@ -7,13 +7,13 @@ import Combine
 import UIKit
 
 public final class BikeSyncViewModel: ObservableObject {
-    public let settings = AppSettingsManager.shared
-    public let radioManager = MultipeerRadioManager()
-    public let audioManager = AudioIntercomManager()
-    public let locationManager = LocationManager()
-    public let metricsManager = RideMetricsManager()
-    public let navManager = NavigationManager()
-    public let healthKit = HealthKitService.shared
+    public var settings = AppSettingsManager.shared
+    public var radioManager = MultipeerRadioManager()
+    public var audioManager = AudioIntercomManager()
+    public var locationManager = LocationManager()
+    public var metricsManager = RideMetricsManager()
+    public var navManager = NavigationManager()
+    public var healthKit = HealthKitService.shared
     
     // Map Camera (Stays in hardware-accelerated .userLocation follow mode by default)
     @Published public var mapPosition: MapCameraPosition = .userLocation(followsHeading: false, fallback: .automatic)
