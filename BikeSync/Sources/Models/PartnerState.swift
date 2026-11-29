@@ -1,7 +1,7 @@
 import Foundation
 import CoreLocation
 
-/// Destination model for navigation, home base, saved places, and peer route syncing
+/// Destination model for navigation, home base, saved places, and multi-stop ride plans
 public struct NavDestination: Codable, Equatable, Hashable, Identifiable {
     public var id: String { "\(name)-\(String(format: "%.5f", latitude))-\(String(format: "%.5f", longitude))" }
     public var name: String
@@ -23,6 +23,19 @@ public struct NavDestination: Codable, Equatable, Hashable, Identifiable {
     }
 }
 
+/// Complete Multi-Stop Ride Plan payload synced between riding partners
+public struct SharedRidePlan: Codable, Equatable {
+    public let senderName: String
+    public let stops: [NavDestination]
+    public let activeStopIndex: Int
+    
+    public init(senderName: String, stops: [NavDestination], activeStopIndex: Int) {
+        self.senderName = senderName
+        self.stops = stops
+        self.activeStopIndex = activeStopIndex
+    }
+}
+
 /// Saved / Trusted Riding Partner record for automatic reconnection and management
 public struct SavedPartner: Codable, Equatable, Identifiable {
     public var id: String { displayName }
@@ -41,9 +54,10 @@ public struct SavedPartner: Codable, Equatable, Identifiable {
 
 /// Quick preset tactical alert pings between riders
 public enum QuickAlertPing: String, Codable, CaseIterable, Identifiable {
+    case needHelpStop = "🚨 Need Help / Mechanical — Please Stop!"
     case slowDown = "Slow Down / Hold Up!"
-    case stoppingAhead = "Stopping Ahead"
-    case hazard = "Caution / Hazard Ahead"
+    case stoppingAhead = "Stopping Ahead for Break"
+    case hazard = "Caution / Hazard on Trail Ahead"
     case checkIn = "Audio Check / Can You Hear Me?"
     case allGood = "All Good / Keep Rolling 👍"
     
@@ -51,8 +65,9 @@ public enum QuickAlertPing: String, Codable, CaseIterable, Identifiable {
     
     public var icon: String {
         switch self {
+        case .needHelpStop: return "exclamationmark.octagon.fill"
         case .slowDown: return "hand.raised.fill"
-        case .stoppingAhead: return "octagon.fill"
+        case .stoppingAhead: return "pause.circle.fill"
         case .hazard: return "exclamationmark.triangle.fill"
         case .checkIn: return "waveform.badge.mic"
         case .allGood: return "hand.thumbsup.fill"
@@ -101,6 +116,7 @@ public struct PartnerState: Codable, Equatable {
 public enum BikeSyncMessage: Codable {
     case telemetry(PartnerState)
     case setDestination(NavDestination)
+    case syncRidePlan(SharedRidePlan)
     case clearDestination
     case quickPing(sender: String, alert: QuickAlertPing)
     case ping(TimeInterval)

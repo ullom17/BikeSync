@@ -32,9 +32,16 @@ public struct RouteStepItem: Identifiable {
 public final class NavigationManager: NSObject, ObservableObject {
     @Published public var homeBase: NavDestination?
     @Published public var savedPlaces: [NavDestination] = []
+    
+    // Multi-Stop Ride Plan Support
+    @Published public var ridePlanStops: [NavDestination] = []
+    @Published public var activeStopIndex: Int = 0
     @Published public var currentDestination: NavDestination?
+    @Published public var lastSyncedPlanAuthor: String?
+    
     @Published public var activeRoute: MKRoute?
     @Published public var routeCoordinates: [CLLocationCoordinate2D] = []
+    @Published public var upcomingLegsPreviewCoordinates: [CLLocationCoordinate2D] = []
     @Published public var routeSteps: [RouteStepItem] = []
     @Published public var nextStepInstruction: String?
     @Published public var nextStepDistance: String?
@@ -58,6 +65,9 @@ public final class NavigationManager: NSObject, ObservableObject {
     private let homeDefaultsKey = "com.bikesync.homeBase.v2"
     private let savedPlacesKey = "com.bikesync.savedPlaces.v2"
     private var lastRecordedBreadcrumb: CLLocation?
+    private var lastAnnouncedStepID: UUID?
+    
+    public var onSpeakTurnInstruction: ((String) -> Void)?
     
     public override init() {
         super.init()
@@ -170,15 +180,92 @@ public final class NavigationManager: NSObject, ObservableObject {
         }
     }
     
+    // MARK: - Multi-Stop Ride Plan Builder & Sync
+    public func addStopToRidePlan(_ stop: NavDestination, from currentLoc: CLLocationCoordinate2D) {
+        DispatchQueue.main.async {
+            if self.ridePlanStops.isEmpty {
+                if let existing = self.currentDestination {
+                    self.ridePlanStops = [existing, stop]
+                    self.activeStopIndex = 0
+                } else {
+                    self.ridePlanStops = [stop]
+                    self.activeStopIndex = 0
+                    self.currentDestination = stop
+                    self.calculateRoute(from: currentLoc, to: stop.coordinate)
+                }
+            } else {
+                self.ridePlanStops.append(stop)
+            }
+            self.rebuildUpcomingLegPreview(from: currentLoc)
+        }
+    }
+    
+    public func advanceToNextStop(from currentLoc: CLLocationCoordinate2D) {
+        guard !ridePlanStops.isEmpty, (activeStopIndex + 1) < ridePlanStops.count else { return }
+        activeStopIndex += 1
+        let nextDest = ridePlanStops[activeStopIndex]
+        currentDestination = nextDest
+        calculateRoute(from: currentLoc, to: nextDest.coordinate)
+        rebuildUpcomingLegPreview(from: currentLoc)
+        onSpeakTurnInstruction?("Advancing to Stop \(activeStopIndex + 1): \(nextDest.name)")
+    }
+    
+    public func removeStopFromRidePlan(at index: Int, from currentLoc: CLLocationCoordinate2D) {
+        guard index >= 0 && index < ridePlanStops.count else { return }
+        ridePlanStops.remove(at: index)
+        if ridePlanStops.isEmpty {
+            clearDestination()
+        } else {
+            activeStopIndex = min(activeStopIndex, ridePlanStops.count - 1)
+            let active = ridePlanStops[activeStopIndex]
+            currentDestination = active
+            calculateRoute(from: currentLoc, to: active.coordinate)
+            rebuildUpcomingLegPreview(from: currentLoc)
+        }
+    }
+    
+    public func applySharedRidePlan(_ plan: SharedRidePlan, from currentLoc: CLLocationCoordinate2D) {
+        DispatchQueue.main.async {
+            guard !plan.stops.isEmpty else {
+                self.clearDestination()
+                return
+            }
+            self.lastSyncedPlanAuthor = plan.senderName
+            self.ridePlanStops = plan.stops
+            self.activeStopIndex = min(max(0, plan.activeStopIndex), plan.stops.count - 1)
+            let target = plan.stops[self.activeStopIndex]
+            self.currentDestination = target
+            self.isReverseBreadcrumbActive = false
+            self.calculateRoute(from: currentLoc, to: target.coordinate)
+            self.rebuildUpcomingLegPreview(from: currentLoc)
+        }
+    }
+    
+    private func rebuildUpcomingLegPreview(from currentLoc: CLLocationCoordinate2D) {
+        guard ridePlanStops.count > 1, activeStopIndex < ridePlanStops.count else {
+            upcomingLegsPreviewCoordinates = []
+            return
+        }
+        var coords: [CLLocationCoordinate2D] = []
+        for idx in activeStopIndex..<ridePlanStops.count {
+            coords.append(ridePlanStops[idx].coordinate)
+        }
+        upcomingLegsPreviewCoordinates = coords
+    }
+    
     // MARK: - Pin Drop on Map
-    public func dropPin(at coordinate: CLLocationCoordinate2D, from startCoord: CLLocationCoordinate2D, completion: @escaping (NavDestination) -> Void) {
+    public func dropPin(at coordinate: CLLocationCoordinate2D, from startCoord: CLLocationCoordinate2D, addToPlan: Bool = false, completion: @escaping (NavDestination) -> Void) {
         let initialDest = NavDestination(
             name: "Dropped Pin",
             subtitle: String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude),
             latitude: coordinate.latitude,
             longitude: coordinate.longitude
         )
-        setDestination(initialDest, from: startCoord)
+        if addToPlan {
+            addStopToRidePlan(initialDest, from: startCoord)
+        } else {
+            setDestination(initialDest, from: startCoord)
+        }
         completion(initialDest)
         
         let loc = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
@@ -191,6 +278,9 @@ public final class NavigationManager: NSObject, ObservableObject {
                 if self.currentDestination?.latitude == coordinate.latitude {
                     self.currentDestination = updated
                 }
+                if let idx = self.ridePlanStops.firstIndex(where: { abs($0.latitude - coordinate.latitude) < 0.0001 }) {
+                    self.ridePlanStops[idx] = updated
+                }
                 completion(updated)
             }
         }
@@ -199,6 +289,9 @@ public final class NavigationManager: NSObject, ObservableObject {
     // MARK: - Destination & Routing
     public func setDestination(_ destination: NavDestination, from currentLoc: CLLocationCoordinate2D) {
         DispatchQueue.main.async {
+            self.ridePlanStops = [destination]
+            self.activeStopIndex = 0
+            self.upcomingLegsPreviewCoordinates = []
             self.currentDestination = destination
             self.isReverseBreadcrumbActive = false
             self.searchErrorMessage = nil
@@ -208,7 +301,11 @@ public final class NavigationManager: NSObject, ObservableObject {
     
     public func clearDestination() {
         DispatchQueue.main.async {
+            self.ridePlanStops = []
+            self.activeStopIndex = 0
+            self.upcomingLegsPreviewCoordinates = []
             self.currentDestination = nil
+            self.lastSyncedPlanAuthor = nil
             self.activeRoute = nil
             self.routeCoordinates = []
             self.routeSteps = []
@@ -232,7 +329,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         request.transportType = .walking
         
         let directions = MKDirections(request: request)
-        directions.calculate { [weak self] response, error in
+        directions.calculate { [weak self] response, _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.isCalculatingRoute = false
@@ -278,6 +375,13 @@ public final class NavigationManager: NSObject, ObservableObject {
         guard let dest = currentDestination else { return }
         let destLoc = CLLocation(latitude: dest.latitude, longitude: dest.longitude)
         let directMeters = userLocation.distance(from: destLoc)
+        let directFeet = directMeters * 3.28084
+        
+        // Auto-advance to next stop if multi-stop plan is active and rider arrives within 100 feet
+        if directFeet < 100 && ridePlanStops.count > 1 && (activeStopIndex + 1) < ridePlanStops.count {
+            advanceToNextStop(from: userLocation.coordinate)
+            return
+        }
         
         if routeSteps.isEmpty {
             let miles = directMeters * 0.000621371
@@ -290,7 +394,12 @@ public final class NavigationManager: NSObject, ObservableObject {
             let stepLoc = CLLocation(latitude: firstStep.coordinate.latitude, longitude: firstStep.coordinate.longitude)
             let distToStepFeet = userLocation.distance(from: stepLoc) * 3.28084
             
-            if distToStepFeet < 60 && routeSteps.count > 1 {
+            if distToStepFeet < 250 && lastAnnouncedStepID != firstStep.id {
+                lastAnnouncedStepID = firstStep.id
+                onSpeakTurnInstruction?("In \(Int(max(20, distToStepFeet))) feet, \(firstStep.instructions)")
+            }
+            
+            if distToStepFeet < 55 && routeSteps.count > 1 {
                 routeSteps.removeFirst()
             }
             
@@ -457,9 +566,13 @@ public final class NavigationManager: NSObject, ObservableObject {
         }
     }
     
-    public func selectSuggestion(_ item: SearchSuggestionItem, from currentLoc: CLLocationCoordinate2D, completion: @escaping (NavDestination) -> Void) {
+    public func selectSuggestion(_ item: SearchSuggestionItem, from currentLoc: CLLocationCoordinate2D, addToPlan: Bool = false, completion: @escaping (NavDestination) -> Void) {
         resolveSuggestionToDestination(item) { [weak self] dest in
-            self?.setDestination(dest, from: currentLoc)
+            if addToPlan {
+                self?.addStopToRidePlan(dest, from: currentLoc)
+            } else {
+                self?.setDestination(dest, from: currentLoc)
+            }
             completion(dest)
         }
     }

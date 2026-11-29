@@ -38,10 +38,41 @@ public struct MainDashboardView: View {
                 Map(position: $vm.mapPosition) {
                     UserAnnotation()
                     
+                    // Live Bike-to-Bike Dashed Tether Line Connecting Both Cyclists
+                    if vm.bikeToBikeTetherCoordinates.count == 2 {
+                        MapPolyline(coordinates: vm.bikeToBikeTetherCoordinates)
+                            .stroke(
+                                vm.isPartnerExceedingDistanceAlert ? CockpitTheme.neonCoral : CockpitTheme.neonGreen,
+                                style: StrokeStyle(lineWidth: 3.5, lineCap: .round, dash: [7, 7])
+                            )
+                    }
+                    
+                    // Midpoint Distance Pill on the Tether Line
+                    if let midCoord = vm.bikeToBikeMidpoint, vm.radioManager.isPaired {
+                        Annotation("", coordinate: midCoord) {
+                            Text(vm.distanceStringToPartner)
+                                .font(.system(size: 10, weight: .black, design: .rounded))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule()
+                                        .fill(vm.isPartnerExceedingDistanceAlert ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
+                                        .shadow(radius: 3)
+                                )
+                        }
+                    }
+                    
                     // Breadcrumb History Trail
                     if vm.navManager.breadcrumbs.count >= 2 {
                         MapPolyline(coordinates: vm.navManager.breadcrumbs)
                             .stroke(CockpitTheme.neonAmber.opacity(0.55), style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [6, 6]))
+                    }
+                    
+                    // Multi-Stop Upcoming Legs Preview Polyline
+                    if vm.navManager.upcomingLegsPreviewCoordinates.count >= 2 {
+                        MapPolyline(coordinates: vm.navManager.upcomingLegsPreviewCoordinates)
+                            .stroke(CockpitTheme.neonCyan.opacity(0.45), style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [10, 8]))
                     }
                     
                     // Active Route or Reverse Breadcrumb Polyline
@@ -67,8 +98,19 @@ public struct MainDashboardView: View {
                         }
                     }
                     
-                    // Destination Pin Annotation
-                    if let dest = vm.navManager.currentDestination {
+                    // Multi-Stop Ride Plan Numbered Markers (or Single Destination Pin)
+                    if vm.navManager.ridePlanStops.count > 1 {
+                        ForEach(Array(vm.navManager.ridePlanStops.enumerated()), id: \.element.id) { idx, stop in
+                            Annotation(stop.name, coordinate: stop.coordinate) {
+                                RidePlanStopMapMarker(
+                                    stopNumber: idx + 1,
+                                    name: stop.name,
+                                    isCurrentTarget: idx == vm.navManager.activeStopIndex,
+                                    isCompleted: idx < vm.navManager.activeStopIndex
+                                )
+                            }
+                        }
+                    } else if let dest = vm.navManager.currentDestination {
                         Annotation(dest.name, coordinate: dest.coordinate) {
                             DestinationMapMarker(name: dest.name)
                         }
@@ -210,84 +252,102 @@ public struct MainDashboardView: View {
         }
     }
     
-    // MARK: - Turn-by-Turn Navigation Banner
+    // MARK: - Turn-by-Turn & Multi-Stop Ride Plan Banner
     private func turnByTurnBanner(destination: NavDestination) -> some View {
-        HStack(spacing: 10) {
-            Button(action: {
-                vm.isRouteStepsSheetPresented = true
-            }) {
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber.opacity(0.22) : CockpitTheme.neonCyan.opacity(0.22))
-                            .frame(width: 42, height: 42)
+        VStack(spacing: 6) {
+            HStack(spacing: 10) {
+                Button(action: {
+                    vm.isRouteStepsSheetPresented = true
+                }) {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber.opacity(0.22) : CockpitTheme.neonCyan.opacity(0.22))
+                                .frame(width: 42, height: 42)
+                            
+                            Image(systemName: vm.navManager.isReverseBreadcrumbActive ? "arrow.uturn.backward" : "location.north.line.fill")
+                                .font(.system(size: 19, weight: .bold))
+                                .foregroundColor(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
+                        }
                         
-                        Image(systemName: vm.navManager.isReverseBreadcrumbActive ? "arrow.uturn.backward" : "location.north.line.fill")
-                            .font(.system(size: 19, weight: .bold))
-                            .foregroundColor(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
-                    }
-                    
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            if let stepDist = vm.navManager.nextStepDistance {
-                                Text(stepDist)
-                                    .font(.system(size: 13, weight: .black, design: .rounded))
-                                    .foregroundColor(CockpitTheme.neonCyan)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                if vm.navManager.ridePlanStops.count > 1 {
+                                    Text("STOP \(vm.navManager.activeStopIndex + 1)/\(vm.navManager.ridePlanStops.count)")
+                                        .font(.system(size: 10, weight: .black, design: .rounded))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(CockpitTheme.neonAmber))
+                                }
+                                if let stepDist = vm.navManager.nextStepDistance {
+                                    Text(stepDist)
+                                        .font(.system(size: 13, weight: .black, design: .rounded))
+                                        .foregroundColor(CockpitTheme.neonCyan)
+                                }
+                                Text("•")
+                                    .foregroundColor(.secondary)
+                                Text(destination.name)
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
                             }
-                            Text("•")
-                                .foregroundColor(.secondary)
-                            Text(destination.name)
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
+                            
+                            Text(vm.navManager.nextStepInstruction ?? "Calculating cycling route...")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(0.8))
                                 .lineLimit(1)
                         }
                         
-                        Text(vm.navManager.nextStepInstruction ?? "Calculating cycling route...")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.white.opacity(0.8))
-                            .lineLimit(1)
-                    }
-                    
-                    Spacer(minLength: 2)
-                    
-                    if let remMiles = vm.navManager.remainingDistanceMiles {
-                        VStack(alignment: .trailing, spacing: 1) {
-                            Text(String(format: "%.1f mi", remMiles))
-                                .font(.system(size: 12, weight: .heavy, design: .rounded))
-                                .foregroundColor(.white)
-                            if let eta = vm.navManager.estimatedTimeMinutes {
-                                Text(String(format: "%.0f min", eta))
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(.white.opacity(0.65))
+                        Spacer(minLength: 2)
+                        
+                        if let remMiles = vm.navManager.remainingDistanceMiles {
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text(String(format: "%.1f mi", remMiles))
+                                    .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                    .foregroundColor(.white)
+                                if let eta = vm.navManager.estimatedTimeMinutes {
+                                    Text(String(format: "%.0f min", eta))
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(.white.opacity(0.65))
+                                }
                             }
                         }
                     }
                 }
-            }
-            .buttonStyle(.plain)
-            
-            // Save Destination to Favorites Button
-            Button(action: {
-                if vm.navManager.isFavoritePlace(destination) {
-                    vm.navManager.removeFavoritePlace(destination)
-                    vm.showToast("Removed from Saved Places")
-                } else {
-                    vm.navManager.saveFavoritePlace(destination)
-                    vm.showToast("Saved \(destination.name) to Favorites ★")
+                .buttonStyle(.plain)
+                
+                // Share Ride Plan with Partner Button
+                Button(action: {
+                    if vm.radioManager.isPaired {
+                        vm.shareCurrentRidePlanWithPartner()
+                    } else {
+                        vm.isPairingSheetPresented = true
+                    }
+                }) {
+                    Image(systemName: "paperplane.circle.fill")
+                        .font(.system(size: 22))
+                        .foregroundColor(CockpitTheme.neonGreen)
                 }
-            }) {
-                Image(systemName: vm.navManager.isFavoritePlace(destination) ? "star.fill" : "star")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundColor(CockpitTheme.neonAmber)
-                    .padding(4)
-            }
-            
-            Button(action: {
-                vm.clearDestinationAndSync()
-            }) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 21))
-                    .foregroundColor(.white.opacity(0.6))
+                
+                // Next Stop Button (when on a Multi-Stop Ride Plan)
+                if vm.navManager.ridePlanStops.count > 1 && (vm.navManager.activeStopIndex + 1) < vm.navManager.ridePlanStops.count {
+                    Button(action: {
+                        vm.advanceToNextRidePlanStop()
+                    }) {
+                        Image(systemName: "forward.end.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(CockpitTheme.neonAmber)
+                    }
+                }
+                
+                Button(action: {
+                    vm.clearDestinationAndSync()
+                }) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 21))
+                        .foregroundColor(.white.opacity(0.6))
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -399,9 +459,22 @@ public struct MainDashboardView: View {
                 
                 Spacer(minLength: 0)
                 
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.white.opacity(0.4))
+                if vm.radioManager.isPaired {
+                    Button(action: {
+                        vm.frameBothRidersOnMap()
+                    }) {
+                        Image(systemName: "arrow.up.left.and.down.right.magnifyingglass")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(CockpitTheme.neonGreen)
+                            .frame(width: 30, height: 36)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.1)))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.4))
+                }
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 10)
@@ -983,6 +1056,34 @@ struct DestinationMapMarker: View {
     }
 }
 
+struct RidePlanStopMapMarker: View {
+    let stopNumber: Int
+    let name: String
+    let isCurrentTarget: Bool
+    let isCompleted: Bool
+    
+    var body: some View {
+        VStack(spacing: 2) {
+            ZStack {
+                Circle()
+                    .fill(isCurrentTarget ? CockpitTheme.neonCoral : (isCompleted ? Color.gray : CockpitTheme.neonCyan))
+                    .frame(width: isCurrentTarget ? 34 : 28, height: isCurrentTarget ? 34 : 28)
+                    .shadow(radius: 4)
+                Text("\(stopNumber)")
+                    .font(.system(size: 14, weight: .black, design: .rounded))
+                    .foregroundColor(isCurrentTarget ? .white : .black)
+            }
+            Text(name)
+                .font(.system(size: 9, weight: .heavy, design: .rounded))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.black.opacity(0.8)))
+        }
+    }
+}
+
 struct PartnerMapMarker: View {
     let name: String
     let speedMph: Double
@@ -1493,6 +1594,51 @@ struct DestinationSearchSheet: View {
                 .padding(16)
                 
                 List {
+                    // Active Multi-Stop Ride Plan Itinerary
+                    if !vm.navManager.ridePlanStops.isEmpty {
+                        Section {
+                            ForEach(Array(vm.navManager.ridePlanStops.enumerated()), id: \.element.id) { idx, stop in
+                                HStack(spacing: 10) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(idx == vm.navManager.activeStopIndex ? CockpitTheme.neonCoral : CockpitTheme.neonCyan)
+                                            .frame(width: 24, height: 24)
+                                        Text("\(idx + 1)")
+                                            .font(.system(size: 12, weight: .black, design: .rounded))
+                                            .foregroundColor(idx == vm.navManager.activeStopIndex ? .white : .black)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(stop.name)
+                                            .font(.system(size: 14, weight: .bold))
+                                        Text(idx == vm.navManager.activeStopIndex ? "Active Leg" : (idx < vm.navManager.activeStopIndex ? "Completed" : "Upcoming Stop"))
+                                            .font(.system(size: 11))
+                                            .foregroundColor(idx == vm.navManager.activeStopIndex ? CockpitTheme.neonGreen : .secondary)
+                                    }
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        vm.navManager.removeStopFromRidePlan(at: idx, from: vm.locationManager.effectiveCoordinate)
+                                        vm.shareCurrentRidePlanWithPartner()
+                                    } label: {
+                                        Image(systemName: "minus.circle.fill")
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            
+                            Button {
+                                vm.shareCurrentRidePlanWithPartner()
+                                dismiss()
+                            } label: {
+                                Label("Share Ride Plan with Partner (\(vm.navManager.ridePlanStops.count) stops)", systemImage: "paperplane.fill")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundColor(CockpitTheme.neonGreen)
+                            }
+                        } header: {
+                            Text("Active Ride Plan Itinerary")
+                        }
+                    }
+                    
                     // Quick Actions & Home Base
                     Section("Home Base & Map Pin") {
                         if let home = vm.navManager.homeBase {
@@ -1612,11 +1758,11 @@ struct DestinationSearchSheet: View {
                         }
                         
                         ForEach(vm.navManager.suggestions) { item in
-                            HStack(spacing: 10) {
+                            HStack(spacing: 8) {
                                 Button(action: {
-                                    vm.navManager.selectSuggestion(item, from: vm.locationManager.effectiveCoordinate) { dest in
+                                    vm.navManager.selectSuggestion(item, from: vm.locationManager.effectiveCoordinate, addToPlan: false) { dest in
                                         vm.frameDestination(dest)
-                                        vm.radioManager.broadcastDestination(dest)
+                                        vm.shareCurrentRidePlanWithPartner()
                                         vm.showToast("Routing to \(dest.name)")
                                     }
                                     dismiss()
@@ -1649,6 +1795,23 @@ struct DestinationSearchSheet: View {
                                 }
                                 .buttonStyle(.plain)
                                 
+                                // Add as Multi-Stop Waypoint Button
+                                Button {
+                                    vm.navManager.selectSuggestion(item, from: vm.locationManager.effectiveCoordinate, addToPlan: true) { dest in
+                                        vm.frameDestination(dest)
+                                        vm.shareCurrentRidePlanWithPartner()
+                                        vm.showToast("Added Stop #\(vm.navManager.ridePlanStops.count): \(dest.name)")
+                                    }
+                                } label: {
+                                    Text("+Stop")
+                                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                                        .foregroundColor(CockpitTheme.neonAmber)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(Capsule().stroke(CockpitTheme.neonAmber, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                
                                 // Quick Save to Favorites button
                                 Button {
                                     vm.navManager.resolveSuggestionToDestination(item) { dest in
@@ -1657,9 +1820,9 @@ struct DestinationSearchSheet: View {
                                     }
                                 } label: {
                                     Image(systemName: "star")
-                                        .font(.system(size: 16, weight: .bold))
+                                        .font(.system(size: 15, weight: .bold))
                                         .foregroundColor(CockpitTheme.neonAmber)
-                                        .padding(6)
+                                        .padding(4)
                                 }
                                 .buttonStyle(.plain)
                             }

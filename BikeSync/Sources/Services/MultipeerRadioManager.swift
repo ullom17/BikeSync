@@ -25,6 +25,7 @@ public protocol MultipeerRadioDelegate: AnyObject {
     func radioManager(_ manager: MultipeerRadioManager, didReceiveTelemetry telemetry: PartnerState)
     func radioManager(_ manager: MultipeerRadioManager, didReceiveAudioData data: Data)
     func radioManager(_ manager: MultipeerRadioManager, didReceiveSyncedDestination destination: NavDestination)
+    func radioManager(_ manager: MultipeerRadioManager, didReceiveSyncedRidePlan plan: SharedRidePlan)
     func radioManagerDidReceiveClearDestination(_ manager: MultipeerRadioManager)
     func radioManagerDidLosePartner(_ manager: MultipeerRadioManager, lastCoordinate: CLLocationCoordinate2D?, lastDistanceFeet: Double?)
     func radioManager(_ manager: MultipeerRadioManager, didReceiveQuickPing alert: QuickAlertPing, from sender: String)
@@ -287,7 +288,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         }
     }
     
-    // MARK: - Broadcasting & Quick Alert Pings
+    // MARK: - Broadcasting & Ride Plan Sync
     public func sendQuickPing(_ alert: QuickAlertPing) {
         if isVirtualPartnerActive {
             speakAlert("Sent alert: \(alert.rawValue)")
@@ -300,6 +301,17 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         }
         guard !session.connectedPeers.isEmpty else { return }
         sendMessage(.quickPing(sender: myRiderName, alert: alert))
+    }
+    
+    public func broadcastRidePlan(stops: [NavDestination], activeIndex: Int) {
+        guard !stops.isEmpty else { return }
+        if isVirtualPartnerActive {
+            speakAlert("Shared ride plan with Demo Partner.")
+            return
+        }
+        guard !session.connectedPeers.isEmpty else { return }
+        let plan = SharedRidePlan(senderName: myRiderName, stops: stops, activeStopIndex: activeIndex)
+        sendMessage(.syncRidePlan(plan))
     }
     
     public func broadcastTelemetry(_ telemetry: PartnerState) {
@@ -392,6 +404,9 @@ extension MultipeerRadioManager: MCSessionDelegate {
                 case .setDestination(let destination):
                     self.speakAlert("Destination synced: \(destination.name)")
                     self.delegate?.radioManager(self, didReceiveSyncedDestination: destination)
+                case .syncRidePlan(let plan):
+                    self.speakAlert("\(plan.senderName) shared a ride plan with \(plan.stops.count) stops.")
+                    self.delegate?.radioManager(self, didReceiveSyncedRidePlan: plan)
                 case .clearDestination:
                     self.delegate?.radioManagerDidReceiveClearDestination(self)
                 case .quickPing(let sender, let alert):
@@ -437,9 +452,7 @@ extension MultipeerRadioManager: MCNearbyServiceBrowserDelegate {
             if !self.discoveredRiders.contains(where: { $0.peerID == peerID }) {
                 self.discoveredRiders.append(rider)
             }
-            // Auto-reconnect if this is a saved trusted partner and we are not currently connected
             if !self.isPaired && self.connectionState == .notConnected && self.isTrustedAutoReconnectPartner(name) {
-                // Deterministic tie-breaker to prevent simultaneous double-invite collision
                 if self.myRiderName < name {
                     self.connectToRider(rider)
                 }
