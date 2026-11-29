@@ -150,6 +150,8 @@ public final class BikeSyncViewModel: ObservableObject {
     
     public func recalculatePartnerDisplay() {
         let state = radioManager.connectionState
+        audioManager.isCurrentlyPairedWithRealPartner = (state == .connected && !radioManager.isVirtualPartnerActive)
+        
         guard let partner = radioManager.partnerTelemetry, radioManager.isPaired else {
             isPartnerExceedingDistanceAlert = false
             displayedPartnerCoordinate = nil

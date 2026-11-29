@@ -1111,8 +1111,9 @@ private struct IsolatedBottomIntercomDeck: View {
                 
                 Spacer(minLength: 2)
                 
+                // Headset / Audio Route Pill
                 Button(action: onOpenPairing) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: audioManager.isHeadsetConnected ? "airpodspro" : "speaker.wave.2.fill")
                             .foregroundColor(audioManager.isHeadsetConnected ? CockpitTheme.neonGreen : CockpitTheme.neonCyan)
                         Text(audioManager.audioRouteDescription)
@@ -1120,21 +1121,41 @@ private struct IsolatedBottomIntercomDeck: View {
                     }
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.white.opacity(0.9))
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 9)
                     .background(Capsule().fill(Color.white.opacity(0.1)))
                 }
                 
+                // 1-Tap Mic Echo Test Toggle Right on the Main Deck
+                Button(action: {
+                    audioManager.isLoopbackTestEnabled.toggle()
+                    audioManager.runQuickSpeakerAndHeadsetTest()
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: audioManager.isLoopbackTestEnabled ? "ear.badge.checkmark" : "ear")
+                        Text("Echo Test")
+                    }
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(audioManager.isLoopbackTestEnabled ? .black : .white.opacity(0.85))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 9)
+                    .background(
+                        Capsule()
+                            .fill(audioManager.isLoopbackTestEnabled ? CockpitTheme.neonCyan : Color.white.opacity(0.1))
+                    )
+                }
+                
+                // Hands-Free Open Mic Toggle
                 Button(action: {
                     audioManager.toggleOpenMic()
                 }) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: audioManager.isOpenMicEnabled ? "mic.fill" : "mic.slash.fill")
-                        Text(audioManager.isOpenMicEnabled ? "Open Mic" : "PTT Only")
+                        Text(audioManager.isOpenMicEnabled ? "Open Mic" : "PTT")
                     }
                     .font(.system(size: 11, weight: .heavy, design: .rounded))
                     .foregroundColor(audioManager.isOpenMicEnabled ? .black : .white)
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 9)
                     .background(
                         Capsule()
@@ -1149,9 +1170,21 @@ private struct IsolatedBottomIntercomDeck: View {
     
     private var tacticalPushToTalkBar: some View {
         let isTransmitting = audioManager.isPushToTalkPressed || audioManager.isOpenMicEnabled
-        let barColor: Color = audioManager.isPushToTalkPressed
-            ? CockpitTheme.neonCoral
-            : (audioManager.isOpenMicEnabled ? CockpitTheme.neonGreen : CockpitTheme.neonCyan.opacity(0.22))
+        let isPlayingTestOrIncoming = audioManager.isPlayingBackAudio || audioManager.isReceivingPartnerVoice
+        
+        let barColor: Color = {
+            if audioManager.isPushToTalkPressed {
+                return CockpitTheme.neonCoral
+            } else if isPlayingTestOrIncoming {
+                return CockpitTheme.neonGreen
+            } else if audioManager.isOpenMicEnabled {
+                return CockpitTheme.neonGreen.opacity(0.85)
+            } else {
+                return CockpitTheme.neonCyan.opacity(0.22)
+            }
+        }()
+        
+        let useDarkText = (isPlayingTestOrIncoming || audioManager.isOpenMicEnabled) && !audioManager.isPushToTalkPressed
         
         return ZStack {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -1159,8 +1192,8 @@ private struct IsolatedBottomIntercomDeck: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .stroke(
-                            isTransmitting ? Color.white.opacity(0.6) : CockpitTheme.neonCyan.opacity(0.55),
-                            lineWidth: isTransmitting ? 2 : 1.2
+                            (isTransmitting || isPlayingTestOrIncoming) ? Color.white.opacity(0.7) : CockpitTheme.neonCyan.opacity(0.55),
+                            lineWidth: (isTransmitting || isPlayingTestOrIncoming) ? 2 : 1.2
                         )
                 )
             
@@ -1169,35 +1202,33 @@ private struct IsolatedBottomIntercomDeck: View {
                     ForEach(0..<audioManager.audioBands.count, id: \.self) { idx in
                         let level = CGFloat(audioManager.audioBands[idx])
                         Capsule()
-                            .fill(isTransmitting ? Color.white : CockpitTheme.neonCyan)
-                            .frame(width: 3.5, height: isTransmitting ? max(8, level * 34) : 10)
+                            .fill(useDarkText ? Color.black : (isTransmitting ? Color.white : CockpitTheme.neonCyan))
+                            .frame(width: 3.5, height: (isTransmitting || isPlayingTestOrIncoming) ? max(8, level * 34) : 10)
                     }
                 }
                 .frame(height: 34)
                 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(pttHeadlineText)
-                        .font(.system(size: 15, weight: .black, design: .rounded))
-                        .foregroundColor(audioManager.isOpenMicEnabled && !audioManager.isPushToTalkPressed ? .black : .white)
+                        .font(.system(size: 14, weight: .black, design: .rounded))
+                        .foregroundColor(useDarkText ? .black : .white)
+                        .lineLimit(1)
                     
                     Text(pttSubtitleText)
                         .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundColor(
-                            audioManager.isOpenMicEnabled && !audioManager.isPushToTalkPressed
-                            ? .black.opacity(0.75)
-                            : .white.opacity(0.75)
-                        )
+                        .foregroundColor(useDarkText ? .black.opacity(0.75) : .white.opacity(0.78))
+                        .lineLimit(1)
                 }
                 
                 Spacer()
                 
-                Image(systemName: isTransmitting ? "waveform.circle.fill" : "hand.tap.fill")
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundColor(audioManager.isOpenMicEnabled && !audioManager.isPushToTalkPressed ? .black : .white)
+                Image(systemName: isPlayingTestOrIncoming ? "speaker.wave.3.fill" : (isTransmitting ? "waveform.circle.fill" : "mic.circle.fill"))
+                    .font(.system(size: 25, weight: .bold))
+                    .foregroundColor(useDarkText ? .black : .white)
             }
             .padding(.horizontal, 14)
         }
-        .frame(height: 56)
+        .frame(height: 58)
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -1214,25 +1245,35 @@ private struct IsolatedBottomIntercomDeck: View {
     
     private var pttHeadlineText: String {
         if audioManager.isPushToTalkPressed {
-            if let partner = radioManager.connectedPartnerName {
-                return "TRANSMITTING TO \(partner.uppercased())"
+            if radioManager.isPaired, let partner = radioManager.connectedPartnerName {
+                return "🎙️ TRANSMITTING TO \(partner.uppercased())..."
             } else {
-                return "MIC LIVE • SOLO MONITOR"
+                return "🎙️ RECORDING VOICE TEST... (SPEAK NOW)"
             }
+        } else if audioManager.isPlayingBackAudio {
+            return "🔊 PLAYING BACK YOUR VOICE TEST..."
+        } else if audioManager.isReceivingPartnerVoice {
+            return "🔊 \(radioManager.connectedPartnerName?.uppercased() ?? "PARTNER") IS SPEAKING..."
         } else if audioManager.isOpenMicEnabled {
-            return audioManager.isVoiceGateOpen ? "VOICE GATE OPEN • TRANSMITTING" : "OPEN MIC • WIND GATE STANDBY"
+            return audioManager.isVoiceGateOpen ? "🎙️ VOICE GATE OPEN • TRANSMITTING" : "OPEN MIC • HANDS-FREE STANDBY"
         } else {
-            return "HOLD TO TALK"
+            return radioManager.isPaired ? "HOLD TO TALK TO \(radioManager.connectedPartnerName?.uppercased() ?? "PARTNER")" : "HOLD TO TALK (SOLO MIC TEST)"
         }
     }
     
     private var pttSubtitleText: String {
         if audioManager.isPushToTalkPressed {
-            return radioManager.isPaired ? "Release thumb when finished speaking" : "Testing mic levels • Tap Partners to connect"
+            return radioManager.isPaired ? "Release thumb when finished speaking" : "Release thumb to hear your voice play back"
+        } else if audioManager.isPlayingBackAudio {
+            return "Playing through \(audioManager.audioRouteDescription)"
+        } else if audioManager.isReceivingPartnerVoice {
+            return "Live incoming intercom via \(audioManager.audioRouteDescription)"
         } else if audioManager.isOpenMicEnabled {
-            return radioManager.isPaired ? "Auto-transmits when you speak above wind noise" : "Speak to test Wind-Noise Gate • Tap Partners to pair"
+            return radioManager.isPaired ? "Auto-transmits when you speak above wind noise" : "Speak to test Wind-Noise Gate"
         } else {
-            return radioManager.isPaired ? "Connected to \(radioManager.connectedPartnerName ?? "Partner")" : "Hold to test mic or talk when paired"
+            return radioManager.isPaired
+                ? "Audio output: \(audioManager.audioRouteDescription)"
+                : "Hold, speak & release to test \(audioManager.audioRouteDescription)"
         }
     }
 }

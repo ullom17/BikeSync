@@ -26,12 +26,14 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     private var dgpsLonOffset: Double = 0.0
     private var hasCalibratedDGPS: Bool = false
     
-    // CoreBluetooth BLE Proximity Ranging
+    // CoreBluetooth BLE Proximity Ranging (Runs on dedicated background queue so it never blocks Main Thread)
     private let bleServiceUUID = CBUUID(string: "B14E594E-C001-4A77-8888-B14E594EC001")
+    private let bleQueue = DispatchQueue(label: "com.bikesync.bleRangingQueue", qos: .utility)
     private var centralManager: CBCentralManager?
     private var peripheralManager: CBPeripheralManager?
     private var smoothedRSSI: Double = -55.0
     private var lastRSSIUpdateTime: TimeInterval = 0
+    private var lastBLEMainPublishTime: TimeInterval = 0
     
     // Throttling timestamps to prevent 60Hz SwiftUI redraw storms
     private var lastHeadingUIUpdateTime: TimeInterval = 0
@@ -76,10 +78,10 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     // MARK: - CoreBluetooth Close-Range RSSI Ranging
     public func startBLEProximityRanging() {
         if centralManager == nil {
-            centralManager = CBCentralManager(delegate: self, queue: .main)
+            centralManager = CBCentralManager(delegate: self, queue: bleQueue)
         }
         if peripheralManager == nil {
-            peripheralManager = CBPeripheralManager(delegate: self, queue: .main)
+            peripheralManager = CBPeripheralManager(delegate: self, queue: bleQueue)
         }
     }
     
@@ -262,11 +264,9 @@ extension LocationManager: CBCentralManagerDelegate, CBPeripheralManagerDelegate
     
     public func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
         let rssiVal = RSSI.intValue
-        // Filter out invalid CoreBluetooth 127 RSSI readings
         guard rssiVal < 0 && rssiVal > -105 else { return }
         
         let now = Date().timeIntervalSince1970
-        // Exponential moving average on RSSI
         if (now - lastRSSIUpdateTime) > 5.0 {
             smoothedRSSI = Double(rssiVal)
         } else {
@@ -274,14 +274,21 @@ extension LocationManager: CBCentralManagerDelegate, CBPeripheralManagerDelegate
         }
         lastRSSIUpdateTime = now
         
-        // Log-distance path loss formula: TxPower at 1 meter (3.28 ft) for iPhone BLE is ~ -54 dBm, path loss exponent n = 2.2
+        // Throttle main-thread publication to at most once every 1.2s
+        guard (now - lastBLEMainPublishTime) >= 1.2 else { return }
+        lastBLEMainPublishTime = now
+        
         let txPower = -54.0
         let distanceMeters = pow(10.0, (txPower - smoothedRSSI) / (10.0 * 2.2))
         let distanceFeet = max(1.0, min(150.0, distanceMeters * 3.28084))
+        let roundedRSSI = Int(smoothedRSSI)
         
-        self.latestPartnerRSSI = Int(smoothedRSSI)
-        if abs((self.bleEstimatedDistanceFeet ?? 0) - distanceFeet) >= 1.0 {
-            self.bleEstimatedDistanceFeet = distanceFeet
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.latestPartnerRSSI = roundedRSSI
+            if abs((self.bleEstimatedDistanceFeet ?? 0) - distanceFeet) >= 1.5 {
+                self.bleEstimatedDistanceFeet = distanceFeet
+            }
         }
     }
     
