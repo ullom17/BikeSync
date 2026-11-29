@@ -8,9 +8,10 @@ import OSLog
 private let logger = Logger(subsystem: "com.bikesync.app", category: "MultipeerRadioManager")
 
 public struct DiscoveredRider: Identifiable, Equatable {
-    public var id: String { peerID.displayName }
+    public var id: String { deviceUUID }
     public let peerID: MCPeerID
     public let riderName: String
+    public let deviceUUID: String
     public let discoveredAt: Date
 }
 
@@ -35,7 +36,10 @@ public protocol MultipeerRadioDelegate: AnyObject {
 public final class MultipeerRadioManager: NSObject, ObservableObject {
     public static let serviceType = "bikesync"
     private let riderNameKey = "com.bikesync.riderName"
+    private let deviceUUIDKey = "com.bikesync.deviceUUID"
     private let savedPartnersKey = "com.bikesync.savedPartners.v2"
+    
+    public let myDeviceUUID: String
     
     @Published public var myRiderName: String {
         didSet {
@@ -66,12 +70,22 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     private var virtualPartnerTimer: Timer?
     private var virtualPartnerAngle: Double = 0.0
     private var lastBaseCoord: CLLocationCoordinate2D?
+    private var lastInviteSentTimestamp: TimeInterval = 0
+    private var peerDisplayNamesByPeerID: [MCPeerID: String] = [:]
     
     public var isPaired: Bool {
         connectionState == .connected || isVirtualPartnerActive
     }
     
     public override init() {
+        if let existingUUID = UserDefaults.standard.string(forKey: deviceUUIDKey), !existingUUID.isEmpty {
+            self.myDeviceUUID = existingUUID
+        } else {
+            let newUUID = String(UUID().uuidString.prefix(8))
+            UserDefaults.standard.set(newUUID, forKey: deviceUUIDKey)
+            self.myDeviceUUID = newUUID
+        }
+        
         let savedName = UserDefaults.standard.string(forKey: riderNameKey)
         let defaultName: String
         if let saved = savedName, !saved.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -102,11 +116,12 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     }
     
     public func registerSavedPartner(displayName: String) {
+        let clean = cleanDisplayName(displayName)
         DispatchQueue.main.async {
-            if let idx = self.savedPartners.firstIndex(where: { $0.displayName == displayName }) {
+            if let idx = self.savedPartners.firstIndex(where: { $0.displayName == clean }) {
                 self.savedPartners[idx].lastConnectedDate = Date()
             } else {
-                let partner = SavedPartner(displayName: displayName, lastConnectedDate: Date(), autoReconnect: true)
+                let partner = SavedPartner(displayName: clean, lastConnectedDate: Date(), autoReconnect: true)
                 self.savedPartners.insert(partner, at: 0)
             }
             self.persistSavedPartners()
@@ -126,20 +141,31 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     }
     
     public func isTrustedAutoReconnectPartner(_ displayName: String) -> Bool {
-        savedPartners.contains { $0.displayName == displayName && $0.autoReconnect }
+        let clean = cleanDisplayName(displayName)
+        return savedPartners.contains { $0.displayName == clean && $0.autoReconnect }
+    }
+    
+    private func cleanDisplayName(_ raw: String) -> String {
+        if let range = raw.range(of: " [") {
+            return String(raw[..<range.lowerBound])
+        }
+        return raw
     }
     
     // MARK: - Session Lifecycle
     private func setupMultipeerSession(withName name: String) {
         let safeName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cyclist" : name
-        self.myPeerID = MCPeerID(displayName: safeName)
+        // Append short hardware tag to MCPeerID so two phones with the same user name or Apple ID never collide in MCSession!
+        let uniquePeerName = "\(safeName) [\(myDeviceUUID.prefix(4))]"
+        self.myPeerID = MCPeerID(displayName: uniquePeerName)
         
-        self.session = MCSession(peer: myPeerID, securityIdentity: nil, encryptionPreference: .none)
+        // Use .optional encryption (DTLS) so modern iOS AWDL sockets stay alive instead of dropping unencrypted links
+        self.session = MCSession(peer: myPeerID, securityIdentity: nil, encryptionPreference: .optional)
         self.session.delegate = self
         
         self.advertiser = MCNearbyServiceAdvertiser(
             peer: myPeerID,
-            discoveryInfo: ["riderName": safeName],
+            discoveryInfo: ["riderName": safeName, "uuid": myDeviceUUID],
             serviceType: Self.serviceType
         )
         self.advertiser.delegate = self
@@ -184,21 +210,27 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         if isVirtualPartnerActive {
             stopVirtualPartner()
         }
+        guard !session.connectedPeers.contains(rider.peerID) else { return }
+        
+        lastInviteSentTimestamp = Date().timeIntervalSince1970
+        peerDisplayNamesByPeerID[rider.peerID] = rider.riderName
+        
         DispatchQueue.main.async {
             self.connectionState = .connecting
             self.connectedPartnerName = rider.riderName
         }
         registerSavedPartner(displayName: rider.riderName)
-        browser.invitePeer(rider.peerID, to: session, withContext: nil, timeout: 15)
+        browser.invitePeer(rider.peerID, to: session, withContext: nil, timeout: 12)
     }
     
     public func respondToInvitation(accept: Bool) {
         guard let invite = pendingInvitation else { return }
+        let cleanName = cleanDisplayName(invite.peerID.displayName)
         if accept {
             if isVirtualPartnerActive { stopVirtualPartner() }
             connectionState = .connecting
-            connectedPartnerName = invite.peerID.displayName
-            registerSavedPartner(displayName: invite.peerID.displayName)
+            connectedPartnerName = cleanName
+            registerSavedPartner(displayName: cleanName)
             invite.handler(true, session)
         } else {
             invite.handler(false, nil)
@@ -250,6 +282,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         let state = PartnerState(
             riderName: "Partner (Demo)",
             coordinate: coord,
+            horizontalAccuracyMeters: 4.0,
             altitude: 1600,
             speedMph: 11.4 + sin(virtualPartnerAngle) * 1.8,
             course: (virtualPartnerAngle.toDegrees()).truncatingRemainder(dividingBy: 360),
@@ -278,6 +311,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         let updated = PartnerState(
             riderName: current.riderName,
             coordinate: current.coordinate,
+            horizontalAccuracyMeters: current.horizontalAccuracyMeters,
             altitude: current.altitude,
             speedMph: current.speedMph,
             course: current.course,
@@ -372,30 +406,59 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
 extension MultipeerRadioManager: MCSessionDelegate {
     public func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
         DispatchQueue.main.async {
-            let previousState = self.connectionState
-            self.connectionState = state
+            let cleanName = self.peerDisplayNamesByPeerID[peerID] ?? self.cleanDisplayName(peerID.displayName)
             
-            if state == .connected {
+            switch state {
+            case .connected:
+                let wasAlreadyConnected = (self.connectionState == .connected && self.connectedPeer == peerID)
+                self.connectionState = .connected
                 self.connectedPeer = peerID
-                self.connectedPartnerName = peerID.displayName
-                self.registerSavedPartner(displayName: peerID.displayName)
-                self.speakAlert("Connected to \(peerID.displayName)")
-            } else if state == .notConnected && previousState == .connected {
-                let lastCoord = self.partnerTelemetry?.coordinate
-                let lastDist = self.lastKnownPartnerDistanceFeet
-                self.lastKnownPartnerCoordinate = lastCoord
+                self.connectedPartnerName = cleanName
+                self.registerSavedPartner(displayName: cleanName)
+                if !wasAlreadyConnected {
+                    self.speakAlert("Connected to \(cleanName)")
+                    self.delegate?.radioManager(self, didChangeState: .connected, peerName: cleanName)
+                }
+                
+            case .connecting:
+                if self.session.connectedPeers.isEmpty {
+                    self.connectionState = .connecting
+                    self.connectedPartnerName = cleanName
+                }
+                
+            case .notConnected:
+                // CRITICAL FIX: Ignore .notConnected events from stale/old MCPeerIDs if we still have an active connected peer!
+                if let activePeer = self.session.connectedPeers.first {
+                    self.connectionState = .connected
+                    self.connectedPeer = activePeer
+                    self.connectedPartnerName = self.peerDisplayNamesByPeerID[activePeer] ?? self.cleanDisplayName(activePeer.displayName)
+                    return
+                }
+                
+                // Only announce disconnect if we were genuinely in the .connected state with this peer
+                let wasConnected = (self.connectionState == .connected)
+                self.connectionState = .notConnected
                 self.connectedPeer = nil
                 self.connectedPartnerName = nil
-                self.partnerTelemetry = nil
                 
-                var alertText = "Partner disconnected."
-                if let dist = lastDist {
-                    alertText += String(format: " Last seen %.0f feet away.", dist)
+                if wasConnected {
+                    let lastCoord = self.partnerTelemetry?.coordinate
+                    let lastDist = self.lastKnownPartnerDistanceFeet
+                    self.lastKnownPartnerCoordinate = lastCoord
+                    self.partnerTelemetry = nil
+                    
+                    var alertText = "Partner disconnected."
+                    if let dist = lastDist, dist > 15 {
+                        alertText += String(format: " Last seen %.0f feet away.", dist)
+                    }
+                    self.speakAlert(alertText)
+                    self.delegate?.radioManagerDidLosePartner(self, lastCoordinate: lastCoord, lastDistanceFeet: lastDist)
+                    self.delegate?.radioManager(self, didChangeState: .notConnected, peerName: cleanName)
                 }
-                self.speakAlert(alertText)
-                self.delegate?.radioManagerDidLosePartner(self, lastCoordinate: lastCoord, lastDistanceFeet: lastDist)
+                
+            @unknown default:
+                break
             }
-            self.delegate?.radioManager(self, didChangeState: state, peerName: peerID.displayName)
         }
     }
     
@@ -438,11 +501,20 @@ extension MultipeerRadioManager: MCSessionDelegate {
 extension MultipeerRadioManager: MCNearbyServiceAdvertiserDelegate {
     public func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peerID: MCPeerID, withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
         DispatchQueue.main.async {
-            if self.autoAcceptInvitations || self.isTrustedAutoReconnectPartner(peerID.displayName) {
+            // If we are already connected to this peer, reject duplicate invite so it doesn't reset the active socket!
+            if self.session.connectedPeers.contains(peerID) {
+                invitationHandler(false, nil)
+                return
+            }
+            
+            let cleanName = self.cleanDisplayName(peerID.displayName)
+            self.peerDisplayNamesByPeerID[peerID] = cleanName
+            
+            if self.autoAcceptInvitations || self.isTrustedAutoReconnectPartner(cleanName) {
                 if self.isVirtualPartnerActive { self.stopVirtualPartner() }
                 self.connectionState = .connecting
-                self.connectedPartnerName = peerID.displayName
-                self.registerSavedPartner(displayName: peerID.displayName)
+                self.connectedPartnerName = cleanName
+                self.registerSavedPartner(displayName: cleanName)
                 invitationHandler(true, self.session)
             } else {
                 self.pendingInvitation = PendingInvitation(peerID: peerID, handler: invitationHandler)
@@ -454,14 +526,22 @@ extension MultipeerRadioManager: MCNearbyServiceAdvertiserDelegate {
 // MARK: - MCNearbyServiceBrowserDelegate
 extension MultipeerRadioManager: MCNearbyServiceBrowserDelegate {
     public func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID, withDiscoveryInfo info: [String : String]?) {
-        let name = info?["riderName"] ?? peerID.displayName
-        let rider = DiscoveredRider(peerID: peerID, riderName: name, discoveredAt: Date())
+        guard peerID != myPeerID else { return }
+        let name = info?["riderName"] ?? cleanDisplayName(peerID.displayName)
+        let remoteUUID = info?["uuid"] ?? peerID.displayName
+        guard remoteUUID != myDeviceUUID else { return }
+        
+        let rider = DiscoveredRider(peerID: peerID, riderName: name, deviceUUID: remoteUUID, discoveredAt: Date())
         DispatchQueue.main.async {
-            if !self.discoveredRiders.contains(where: { $0.peerID == peerID }) {
-                self.discoveredRiders.append(rider)
-            }
-            if !self.isPaired && self.connectionState == .notConnected && self.isTrustedAutoReconnectPartner(name) {
-                if self.myRiderName < name {
+            self.peerDisplayNamesByPeerID[peerID] = name
+            // Replace any stale MCPeerID entry from an older app launch of the same device or rider name!
+            self.discoveredRiders.removeAll { $0.deviceUUID == remoteUUID || $0.riderName == name || $0.peerID == peerID }
+            self.discoveredRiders.append(rider)
+            
+            // Deterministic auto-reconnect for saved partners: only the device with smaller UUID initiates invite to prevent cross-invite collisions!
+            let now = Date().timeIntervalSince1970
+            if !self.isPaired && self.connectionState == .notConnected && (now - self.lastInviteSentTimestamp) > 6.0 {
+                if self.isTrustedAutoReconnectPartner(name) && self.myDeviceUUID < remoteUUID {
                     self.connectToRider(rider)
                 }
             }
