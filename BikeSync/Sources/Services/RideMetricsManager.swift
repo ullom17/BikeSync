@@ -2,19 +2,49 @@ import Foundation
 import CoreLocation
 import UIKit
 
-public struct CompletedRideSummary: Identifiable {
-    public let id = UUID()
+public struct CompletedRideSummary: Codable, Equatable, Identifiable {
+    public let id: UUID
     public let date: Date
     public let distanceMiles: Double
+    public let movingSeconds: Int
+    public let elapsedSeconds: Int
     public let movingTimeFormatted: String
     public let elapsedTimeFormatted: String
     public let averageSpeedMph: Double
     public let maxSpeedMph: Double
     public let elevationGainFeet: Double
     public let caloriesBurned: Double
+    
+    public init(
+        id: UUID = UUID(),
+        date: Date,
+        distanceMiles: Double,
+        movingSeconds: Int,
+        elapsedSeconds: Int,
+        movingTimeFormatted: String,
+        elapsedTimeFormatted: String,
+        averageSpeedMph: Double,
+        maxSpeedMph: Double,
+        elevationGainFeet: Double,
+        caloriesBurned: Double
+    ) {
+        self.id = id
+        self.date = date
+        self.distanceMiles = distanceMiles
+        self.movingSeconds = movingSeconds
+        self.elapsedSeconds = elapsedSeconds
+        self.movingTimeFormatted = movingTimeFormatted
+        self.elapsedTimeFormatted = elapsedTimeFormatted
+        self.averageSpeedMph = averageSpeedMph
+        self.maxSpeedMph = maxSpeedMph
+        self.elevationGainFeet = elevationGainFeet
+        self.caloriesBurned = caloriesBurned
+    }
 }
 
 public final class RideMetricsManager: ObservableObject {
+    private let rideHistoryKey = "com.bikesync.rideHistory.v2"
+    
     @Published public private(set) var isRideActive: Bool = false
     @Published public private(set) var isPaused: Bool = false
     @Published public private(set) var isAutoPaused: Bool = false
@@ -29,6 +59,7 @@ public final class RideMetricsManager: ObservableObject {
     @Published public private(set) var elevationGainFeet: Double = 0.0
     @Published public private(set) var activeCalories: Double = 0.0
     @Published public var lastRideSummary: CompletedRideSummary?
+    @Published public var rideHistory: [CompletedRideSummary] = []
     
     private var timer: Timer?
     private var lastLocation: CLLocation?
@@ -37,8 +68,52 @@ public final class RideMetricsManager: ObservableObject {
     
     private let autoPauseThresholdMph: Double = 1.5
     
-    public init() {}
+    public init() {
+        loadRideHistory()
+    }
     
+    // MARK: - Persistent Ride Logbook
+    private func loadRideHistory() {
+        if let data = UserDefaults.standard.data(forKey: rideHistoryKey),
+           let saved = try? JSONDecoder().decode([CompletedRideSummary].self, from: data) {
+            self.rideHistory = saved
+        }
+    }
+    
+    private func persistRideHistory() {
+        if let encoded = try? JSONEncoder().encode(rideHistory) {
+            UserDefaults.standard.set(encoded, forKey: rideHistoryKey)
+        }
+    }
+    
+    public func deleteRideFromHistory(_ ride: CompletedRideSummary) {
+        rideHistory.removeAll { $0.id == ride.id }
+        persistRideHistory()
+    }
+    
+    public func deleteRides(at offsets: IndexSet) {
+        rideHistory.remove(atOffsets: offsets)
+        persistRideHistory()
+    }
+    
+    public func clearAllRideHistory() {
+        rideHistory.removeAll()
+        persistRideHistory()
+    }
+    
+    public var lifetimeMiles: Double {
+        rideHistory.reduce(0) { $0 + $1.distanceMiles }
+    }
+    
+    public var lifetimeCalories: Double {
+        rideHistory.reduce(0) { $0 + $1.caloriesBurned }
+    }
+    
+    public var lifetimeElevationFeet: Double {
+        rideHistory.reduce(0) { $0 + $1.elevationGainFeet }
+    }
+    
+    // MARK: - Active Ride Lifecycle
     public func startRide() {
         haptic.notificationOccurred(.success)
         isRideActive = true
@@ -70,6 +145,8 @@ public final class RideMetricsManager: ObservableObject {
         let summary = CompletedRideSummary(
             date: Date(),
             distanceMiles: totalDistanceMiles,
+            movingSeconds: movingSeconds,
+            elapsedSeconds: elapsedSeconds,
             movingTimeFormatted: formattedMovingTime,
             elapsedTimeFormatted: formattedElapsedTime,
             averageSpeedMph: averageSpeedMph,
@@ -83,6 +160,9 @@ public final class RideMetricsManager: ObservableObject {
         isAutoPaused = false
         timer?.invalidate()
         timer = nil
+        
+        self.rideHistory.insert(summary, at: 0)
+        self.persistRideHistory()
         self.lastRideSummary = summary
     }
     
@@ -102,8 +182,9 @@ public final class RideMetricsManager: ObservableObject {
             if movingSeconds > 0 && totalDistanceMiles > 0 {
                 averageSpeedMph = (totalDistanceMiles / Double(movingSeconds)) * 3600.0
             }
-            // Cycling calorie burn estimate (~38 kcal/mile + baseline active effort)
-            activeCalories = (totalDistanceMiles * 38.0) + (Double(movingSeconds) * 0.08)
+            // Weight-scaled calorie estimate
+            let weightFactor = max(0.6, AppSettingsManager.shared.riderWeightLbs / 175.0)
+            activeCalories = ((totalDistanceMiles * 38.0) + (Double(movingSeconds) * 0.08)) * weightFactor
         }
     }
     
@@ -118,8 +199,7 @@ public final class RideMetricsManager: ObservableObject {
             maxSpeedMph = speedMph
         }
         
-        // Auto-pause only after rider has started moving at least once
-        if totalDistanceMiles > 0.01 && speedMph < autoPauseThresholdMph {
+        if AppSettingsManager.shared.autoPauseEnabled && totalDistanceMiles > 0.01 && speedMph < autoPauseThresholdMph {
             consecutiveSlowSeconds += 1
             if consecutiveSlowSeconds >= 5 && !isAutoPaused {
                 isAutoPaused = true

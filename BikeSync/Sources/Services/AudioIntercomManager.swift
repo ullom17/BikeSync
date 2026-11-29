@@ -1,9 +1,26 @@
 import Foundation
 import AVFoundation
+import AVKit
+import SwiftUI
 import UIKit
 import OSLog
 
 private let logger = Logger(subsystem: "com.bikesync.app", category: "AudioIntercomManager")
+
+/// Native iOS Bluetooth / AirPlay Audio Route Selector Button
+public struct BluetoothAudioRoutePicker: UIViewRepresentable {
+    public init() {}
+    
+    public func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = UIColor(red: 0.0, green: 0.88, blue: 1.0, alpha: 1.0)
+        picker.activeTintColor = UIColor(red: 0.05, green: 0.92, blue: 0.52, alpha: 1.0)
+        picker.prioritizesVideoDevices = false
+        return picker
+    }
+    
+    public func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
 
 public protocol AudioIntercomDelegate: AnyObject {
     func audioIntercom(_ intercom: AudioIntercomManager, didCaptureAudioChunk data: Data)
@@ -20,7 +37,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     @Published public var audioBands: [Float] = Array(repeating: 0.12, count: 12)
     @Published public var isLoopbackTestEnabled: Bool = false
     @Published public var micPermissionGranted: Bool = false
-    @Published public var statusBannerText: String = "HOLD TO TALK"
+    @Published public var isVoiceGateOpen: Bool = false
     
     public weak var delegate: AudioIntercomDelegate?
     
@@ -29,8 +46,8 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     private var isEngineRunning = false
     private var recordedPTTChunks: [Data] = []
     private var visualSimulationTimer: Timer?
+    private var lastVoiceAboveGateTimestamp: TimeInterval = 0
     
-    // Standardized 16kHz 16-bit mono PCM format for network transport and playback
     private let transportFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
     private let hapticRigid = UIImpactFeedbackGenerator(style: .rigid)
     private let hapticSoft = UIImpactFeedbackGenerator(style: .light)
@@ -72,6 +89,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             playWalkieChirp(rising: true)
         } else {
             playWalkieChirp(rising: false)
+            isVoiceGateOpen = false
             resetVisualizer()
         }
     }
@@ -80,6 +98,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         guard !isPushToTalkPressed else { return }
         hapticRigid.impactOccurred(intensity: 1.0)
         isPushToTalkPressed = true
+        isVoiceGateOpen = true
         recordedPTTChunks.removeAll()
         ensureAudioEngineStarted()
         playWalkieChirp(rising: true)
@@ -93,6 +112,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         playWalkieChirp(rising: false)
         
         if !isOpenMicEnabled {
+            isVoiceGateOpen = false
             stopVisualizerHeartbeat()
             resetVisualizer()
         }
@@ -151,30 +171,45 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    /// Hardware-agnostic audio processing: extracts RMS level, updates 12-band spectrum, and downsamples to 16kHz Int16 PCM
     private func processMicrophoneBuffer(_ buffer: AVAudioPCMBuffer, hardwareSampleRate: Double) {
         let frameLength = Int(buffer.frameLength)
         guard frameLength > 0, let floatData = buffer.floatChannelData?[0] else { return }
         
-        // 1. Compute RMS level for real-time voice waveform
         var sumSquares: Float = 0.0
         for i in 0..<frameLength {
             let s = floatData[i]
             sumSquares += s * s
         }
         let rms = sqrt(sumSquares / Float(frameLength))
-        let normalizedLevel = min(1.0, max(0.05, rms * 7.5))
+        let normalizedLevel = min(1.0, max(0.03, rms * 7.5))
         
-        if self.isActivelyTransmitting {
-            DispatchQueue.main.async {
-                self.currentInputLevel = normalizedLevel
-                self.updateSpectrumBands(with: normalizedLevel)
+        // Check Wind-Noise Gate (VOX Squelch) when in Open Mic mode
+        let now = Date().timeIntervalSince1970
+        let gateThreshold = AppSettingsManager.shared.openMicWindGateThreshold
+        var shouldPassGate = false
+        
+        if isPushToTalkPressed {
+            shouldPassGate = true
+        } else if isOpenMicEnabled {
+            if normalizedLevel >= gateThreshold {
+                lastVoiceAboveGateTimestamp = now
+                shouldPassGate = true
+            } else if (now - lastVoiceAboveGateTimestamp) < 0.45 {
+                // 450ms hold-open tail so word endings aren't cut off
+                shouldPassGate = true
             }
         }
         
-        guard self.isActivelyTransmitting else { return }
+        if self.isActivelyTransmitting || self.isLoopbackTestEnabled {
+            DispatchQueue.main.async {
+                self.currentInputLevel = normalizedLevel
+                self.isVoiceGateOpen = shouldPassGate
+                self.updateSpectrumBands(with: shouldPassGate ? normalizedLevel : 0.10)
+            }
+        }
         
-        // 2. Downsample directly to 16kHz Int16 PCM safely
+        guard (self.isActivelyTransmitting && shouldPassGate) || self.isLoopbackTestEnabled else { return }
+        
         let ratio = max(1.0, hardwareSampleRate / 16000.0)
         let outSampleCount = Int(Double(frameLength) / ratio)
         guard outSampleCount > 0 else { return }
@@ -196,10 +231,12 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.playIncomingAudio(data: data)
         }
         
-        self.delegate?.audioIntercom(self, didCaptureAudioChunk: data)
+        if self.isActivelyTransmitting && shouldPassGate {
+            self.delegate?.audioIntercom(self, didCaptureAudioChunk: data)
+        }
     }
     
-    // MARK: - Playback & Walkie-Talkie Chirp Synthesis
+    // MARK: - Playback with Volume Boost & Walkie-Talkie Chirp
     public func playIncomingAudio(data: Data) {
         if !isEngineRunning {
             startAudioEngine()
@@ -215,9 +252,18 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
               let channelPtr = pcmBuffer.int16ChannelData?[0] else { return }
         
         pcmBuffer.frameLength = frameCount
+        let boost = AppSettingsManager.shared.incomingVoiceVolumeBoost
+        
         data.withUnsafeBytes { rawPtr in
-            if let base = rawPtr.baseAddress {
+            guard let base = rawPtr.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            if abs(boost - 1.0) < 0.05 {
                 memcpy(channelPtr, base, Int(frameCount) * 2)
+            } else {
+                for i in 0..<Int(frameCount) {
+                    let amplified = Float(base[i]) * boost
+                    let clamped = max(-32767.0, min(32767.0, amplified))
+                    channelPtr[i] = Int16(clamped)
+                }
             }
         }
         
@@ -227,7 +273,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    /// Plays back a series of recorded audio chunks (used for Virtual Partner walkie-talkie echo test)
     public func playEchoTransmission(chunks: [Data], completion: @escaping () -> Void) {
         guard !chunks.isEmpty else {
             completion()
@@ -244,8 +289,8 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    /// Synthesizes a clean tactical walkie-talkie chirp tone in memory
     public func playWalkieChirp(rising: Bool) {
+        guard AppSettingsManager.shared.walkieChirpEnabled else { return }
         if !isEngineRunning {
             startAudioEngine()
         }
@@ -255,7 +300,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
               engine.isRunning else { return }
         
         let sampleRate = 16000.0
-        let duration = 0.075 // 75ms tactical chirp
+        let duration = 0.075
         let frameCount = UInt32(sampleRate * duration)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: transportFormat, frameCapacity: frameCount),
               let ptr = buffer.int16ChannelData?[0] else { return }
@@ -267,7 +312,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         for i in 0..<Int(frameCount) {
             let progress = Double(i) / Double(frameCount)
             let freq = startFreq + (endFreq - startFreq) * progress
-            let envelope = sin(progress * .pi) // Smooth fade in/out to avoid pop
+            let envelope = sin(progress * .pi)
             let sample = sin(2.0 * .pi * freq * (Double(i) / sampleRate)) * envelope * 0.25
             ptr[i] = Int16(sample * 32767.0)
         }
@@ -309,7 +354,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         self.audioBands = Array(repeating: 0.12, count: 12)
     }
     
-    // MARK: - Audio Route Monitoring
     private func monitorAudioRouteChanges() {
         NotificationCenter.default.addObserver(
             self,

@@ -27,11 +27,13 @@ public protocol MultipeerRadioDelegate: AnyObject {
     func radioManager(_ manager: MultipeerRadioManager, didReceiveSyncedDestination destination: NavDestination)
     func radioManagerDidReceiveClearDestination(_ manager: MultipeerRadioManager)
     func radioManagerDidLosePartner(_ manager: MultipeerRadioManager, lastCoordinate: CLLocationCoordinate2D?, lastDistanceFeet: Double?)
+    func radioManager(_ manager: MultipeerRadioManager, didReceiveQuickPing alert: QuickAlertPing, from sender: String)
 }
 
 public final class MultipeerRadioManager: NSObject, ObservableObject {
     public static let serviceType = "bikesync"
     private let riderNameKey = "com.bikesync.riderName"
+    private let savedPartnersKey = "com.bikesync.savedPartners.v2"
     
     @Published public var myRiderName: String {
         didSet {
@@ -40,6 +42,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     }
     
     @Published public private(set) var discoveredRiders: [DiscoveredRider] = []
+    @Published public var savedPartners: [SavedPartner] = []
     @Published public private(set) var connectedPeer: MCPeerID?
     @Published public private(set) var connectedPartnerName: String?
     @Published public private(set) var connectionState: MCSessionState = .notConnected
@@ -60,6 +63,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     private let speechSynthesizer = AVSpeechSynthesizer()
     private var virtualPartnerTimer: Timer?
     private var virtualPartnerAngle: Double = 0.0
+    private var lastBaseCoord: CLLocationCoordinate2D?
     
     public var isPaired: Bool {
         connectionState == .connected || isVirtualPartnerActive
@@ -77,9 +81,53 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         self.myRiderName = defaultName
         super.init()
         
+        loadSavedPartners()
         setupMultipeerSession(withName: defaultName)
     }
     
+    // MARK: - Saved / Trusted Partners Persistence
+    private func loadSavedPartners() {
+        if let data = UserDefaults.standard.data(forKey: savedPartnersKey),
+           let decoded = try? JSONDecoder().decode([SavedPartner].self, from: data) {
+            self.savedPartners = decoded
+        }
+    }
+    
+    private func persistSavedPartners() {
+        if let encoded = try? JSONEncoder().encode(savedPartners) {
+            UserDefaults.standard.set(encoded, forKey: savedPartnersKey)
+        }
+    }
+    
+    public func registerSavedPartner(displayName: String) {
+        DispatchQueue.main.async {
+            if let idx = self.savedPartners.firstIndex(where: { $0.displayName == displayName }) {
+                self.savedPartners[idx].lastConnectedDate = Date()
+            } else {
+                let partner = SavedPartner(displayName: displayName, lastConnectedDate: Date(), autoReconnect: true)
+                self.savedPartners.insert(partner, at: 0)
+            }
+            self.persistSavedPartners()
+        }
+    }
+    
+    public func toggleAutoReconnect(for partner: SavedPartner) {
+        if let idx = savedPartners.firstIndex(where: { $0.id == partner.id }) {
+            savedPartners[idx].autoReconnect.toggle()
+            persistSavedPartners()
+        }
+    }
+    
+    public func removeSavedPartner(_ partner: SavedPartner) {
+        savedPartners.removeAll { $0.id == partner.id }
+        persistSavedPartners()
+    }
+    
+    public func isTrustedAutoReconnectPartner(_ displayName: String) -> Bool {
+        savedPartners.contains { $0.displayName == displayName && $0.autoReconnect }
+    }
+    
+    // MARK: - Session Lifecycle
     private func setupMultipeerSession(withName name: String) {
         let safeName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cyclist" : name
         self.myPeerID = MCPeerID(displayName: safeName)
@@ -130,7 +178,6 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         }
     }
     
-    /// Explicitly invite a selected rider from the Pairing UI
     public func connectToRider(_ rider: DiscoveredRider) {
         if isVirtualPartnerActive {
             stopVirtualPartner()
@@ -139,6 +186,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
             self.connectionState = .connecting
             self.connectedPartnerName = rider.riderName
         }
+        registerSavedPartner(displayName: rider.riderName)
         browser.invitePeer(rider.peerID, to: session, withContext: nil, timeout: 15)
     }
     
@@ -148,6 +196,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
             if isVirtualPartnerActive { stopVirtualPartner() }
             connectionState = .connecting
             connectedPartnerName = invite.peerID.displayName
+            registerSavedPartner(displayName: invite.peerID.displayName)
             invite.handler(true, session)
         } else {
             invite.handler(false, nil)
@@ -176,6 +225,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         isVirtualPartnerActive = true
         connectionState = .connected
         connectedPartnerName = "Partner (Demo)"
+        registerSavedPartner(displayName: "Partner (Demo)")
         speakAlert("Demo partner connected.")
         
         virtualPartnerAngle = 0.0
@@ -190,11 +240,8 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         }
     }
     
-    private var lastBaseCoord: CLLocationCoordinate2D?
-    
     private func updateVirtualPartnerPosition(around center: CLLocationCoordinate2D) {
         lastBaseCoord = center
-        // Orbit ~45 to 85 feet behind/around the rider
         let latOffset = 0.00018 * cos(virtualPartnerAngle)
         let lonOffset = 0.00018 * sin(virtualPartnerAngle)
         let coord = CLLocationCoordinate2D(latitude: center.latitude + latOffset, longitude: center.longitude + lonOffset)
@@ -240,7 +287,21 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         }
     }
     
-    // MARK: - Broadcasting
+    // MARK: - Broadcasting & Quick Alert Pings
+    public func sendQuickPing(_ alert: QuickAlertPing) {
+        if isVirtualPartnerActive {
+            speakAlert("Sent alert: \(alert.rawValue)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+                guard let self = self, self.isVirtualPartnerActive else { return }
+                self.speakAlert("Partner says: All good, keep rolling.")
+                self.delegate?.radioManager(self, didReceiveQuickPing: .allGood, from: "Partner (Demo)")
+            }
+            return
+        }
+        guard !session.connectedPeers.isEmpty else { return }
+        sendMessage(.quickPing(sender: myRiderName, alert: alert))
+    }
+    
     public func broadcastTelemetry(_ telemetry: PartnerState) {
         lastBaseCoord = telemetry.coordinate
         guard !session.connectedPeers.isEmpty else { return }
@@ -280,6 +341,7 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     }
     
     public func speakAlert(_ text: String) {
+        guard AppSettingsManager.shared.voicePromptsEnabled else { return }
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
         utterance.rate = 0.52
@@ -298,6 +360,7 @@ extension MultipeerRadioManager: MCSessionDelegate {
             if state == .connected {
                 self.connectedPeer = peerID
                 self.connectedPartnerName = peerID.displayName
+                self.registerSavedPartner(displayName: peerID.displayName)
                 self.speakAlert("Connected to \(peerID.displayName)")
             } else if state == .notConnected && previousState == .connected {
                 let lastCoord = self.partnerTelemetry?.coordinate
@@ -331,6 +394,9 @@ extension MultipeerRadioManager: MCSessionDelegate {
                     self.delegate?.radioManager(self, didReceiveSyncedDestination: destination)
                 case .clearDestination:
                     self.delegate?.radioManagerDidReceiveClearDestination(self)
+                case .quickPing(let sender, let alert):
+                    self.speakAlert("\(sender) says: \(alert.rawValue)")
+                    self.delegate?.radioManager(self, didReceiveQuickPing: alert, from: sender)
                 default:
                     break
                 }
@@ -349,10 +415,11 @@ extension MultipeerRadioManager: MCSessionDelegate {
 extension MultipeerRadioManager: MCNearbyServiceAdvertiserDelegate {
     public func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peerID: MCPeerID, withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
         DispatchQueue.main.async {
-            if self.autoAcceptInvitations {
+            if self.autoAcceptInvitations || self.isTrustedAutoReconnectPartner(peerID.displayName) {
                 if self.isVirtualPartnerActive { self.stopVirtualPartner() }
                 self.connectionState = .connecting
                 self.connectedPartnerName = peerID.displayName
+                self.registerSavedPartner(displayName: peerID.displayName)
                 invitationHandler(true, self.session)
             } else {
                 self.pendingInvitation = PendingInvitation(peerID: peerID, handler: invitationHandler)
@@ -369,6 +436,13 @@ extension MultipeerRadioManager: MCNearbyServiceBrowserDelegate {
         DispatchQueue.main.async {
             if !self.discoveredRiders.contains(where: { $0.peerID == peerID }) {
                 self.discoveredRiders.append(rider)
+            }
+            // Auto-reconnect if this is a saved trusted partner and we are not currently connected
+            if !self.isPaired && self.connectionState == .notConnected && self.isTrustedAutoReconnectPartner(name) {
+                // Deterministic tie-breaker to prevent simultaneous double-invite collision
+                if self.myRiderName < name {
+                    self.connectToRider(rider)
+                }
             }
         }
     }

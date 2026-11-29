@@ -7,7 +7,7 @@ private enum CockpitTheme {
     static let neonGreen = Color(red: 0.05, green: 0.92, blue: 0.52)
     static let neonCoral = Color(red: 1.0, green: 0.25, blue: 0.42)
     static let neonAmber = Color(red: 1.0, green: 0.75, blue: 0.10)
-    static let deepGlass = Color(red: 0.05, green: 0.07, blue: 0.11).opacity(0.78)
+    static let deepGlass = Color(red: 0.05, green: 0.07, blue: 0.11).opacity(0.80)
     static let cardBorder = LinearGradient(
         colors: [Color.white.opacity(0.24), Color.white.opacity(0.05)],
         startPoint: .topLeading,
@@ -19,6 +19,17 @@ public struct MainDashboardView: View {
     @StateObject private var vm = BikeSyncViewModel()
     
     public init() {}
+    
+    private var activeMapStyle: MapStyle {
+        switch vm.settings.mapStyle {
+        case .standard:
+            return .standard(elevation: .realistic, emphasis: .automatic, pointsOfInterest: .including([.park, .restroom, .cafe]))
+        case .hybrid:
+            return .hybrid(elevation: .realistic, pointsOfInterest: .including([.park, .restroom, .cafe]))
+        case .satellite:
+            return .imagery(elevation: .realistic)
+        }
+    }
     
     public var body: some View {
         ZStack {
@@ -46,6 +57,13 @@ public struct MainDashboardView: View {
                     if let home = vm.navManager.homeBase {
                         Annotation("Home Base", coordinate: home.coordinate) {
                             HomeBaseMapMarker()
+                        }
+                    }
+                    
+                    // Saved Favorite Places Annotations
+                    ForEach(vm.navManager.savedPlaces) { place in
+                        Annotation(place.name, coordinate: place.coordinate) {
+                            SavedPlaceMapMarker(name: place.name)
                         }
                     }
                     
@@ -77,7 +95,7 @@ public struct MainDashboardView: View {
                         }
                     }
                 }
-                .mapStyle(.standard(elevation: .realistic, emphasis: .automatic, pointsOfInterest: .including([.park, .restroom, .cafe])))
+                .mapStyle(activeMapStyle)
                 .mapControls {
                     MapScaleView()
                 }
@@ -97,13 +115,13 @@ public struct MainDashboardView: View {
             HStack {
                 Spacer()
                 rightActionDock
-                    .padding(.trailing, 14)
+                    .padding(.trailing, 12)
             }
             
             // 3. TOP & BOTTOM COCKPIT OVERLAYS
             VStack(spacing: 8) {
                 topCockpitStack
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                     .padding(.top, 4)
                 
                 if let toast = vm.toastBannerMessage {
@@ -113,15 +131,15 @@ public struct MainDashboardView: View {
                 
                 if vm.isDropPinModeActive {
                     dropPinInstructionBanner
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 12)
                         .transition(.scale.combined(with: .opacity))
                 }
                 
                 Spacer(minLength: 0)
                 
                 bottomControlDeck
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
             }
         }
         .sheet(isPresented: $vm.isSearchSheetPresented) {
@@ -131,13 +149,37 @@ public struct MainDashboardView: View {
         }
         .sheet(isPresented: $vm.isPairingSheetPresented) {
             PairingAndAudioSheet(vm: vm)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $vm.isSettingsSheetPresented) {
+            SettingsAndGarageSheet(vm: vm)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $vm.isLogbookSheetPresented) {
+            RideLogbookSheet(vm: vm)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $vm.isRouteStepsSheetPresented) {
+            RouteStepsListSheet(vm: vm)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
         .sheet(item: $vm.metricsManager.lastRideSummary) { summary in
-            RideSummarySheet(summary: summary) {
-                vm.metricsManager.lastRideSummary = nil
-            }
+            RideSummarySheet(
+                summary: summary,
+                onOpenLogbook: {
+                    vm.metricsManager.lastRideSummary = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        vm.isLogbookSheetPresented = true
+                    }
+                },
+                onDismiss: {
+                    vm.metricsManager.lastRideSummary = nil
+                }
+            )
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
         }
@@ -146,114 +188,160 @@ public struct MainDashboardView: View {
     // MARK: - Top Cockpit Stack
     private var topCockpitStack: some View {
         VStack(spacing: 8) {
-            // Turn-by-Turn Navigation Banner (Only visible when navigating)
+            // Turn-by-Turn Navigation Banner (Visible when navigating)
             if let dest = vm.navManager.currentDestination {
                 turnByTurnBanner(destination: dest)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
             
             // Primary Speedometer & Partner Selector Row
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 speedometerCard
                 partnerRadarCard
             }
             
-            // 4-Metric Cycling Computer Strip
-            rideComputerStrip
+            // 4-Metric Cycling Computer Strip (Tappable to open Ride Logbook)
+            Button(action: {
+                vm.isLogbookSheetPresented = true
+            }) {
+                rideComputerStrip
+            }
+            .buttonStyle(.plain)
         }
     }
     
     // MARK: - Turn-by-Turn Navigation Banner
     private func turnByTurnBanner(destination: NavDestination) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber.opacity(0.2) : CockpitTheme.neonCyan.opacity(0.2))
-                    .frame(width: 44, height: 44)
-                
-                Image(systemName: vm.navManager.isReverseBreadcrumbActive ? "arrow.uturn.backward" : "location.north.line.fill")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
-            }
-            
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    if let stepDist = vm.navManager.nextStepDistance {
-                        Text(stepDist)
-                            .font(.system(size: 13, weight: .black, design: .rounded))
-                            .foregroundColor(CockpitTheme.neonCyan)
+        HStack(spacing: 10) {
+            Button(action: {
+                vm.isRouteStepsSheetPresented = true
+            }) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber.opacity(0.22) : CockpitTheme.neonCyan.opacity(0.22))
+                            .frame(width: 42, height: 42)
+                        
+                        Image(systemName: vm.navManager.isReverseBreadcrumbActive ? "arrow.uturn.backward" : "location.north.line.fill")
+                            .font(.system(size: 19, weight: .bold))
+                            .foregroundColor(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
                     }
-                    Text("•")
-                        .foregroundColor(.secondary)
-                    Text(destination.name)
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                }
-                
-                Text(vm.navManager.nextStepInstruction ?? "Calculating cycling route...")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.white.opacity(0.8))
-                    .lineLimit(1)
-            }
-            
-            Spacer(minLength: 4)
-            
-            if let remMiles = vm.navManager.remainingDistanceMiles {
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(String(format: "%.1f mi", remMiles))
-                        .font(.system(size: 13, weight: .heavy, design: .rounded))
-                        .foregroundColor(.white)
-                    if let eta = vm.navManager.estimatedTimeMinutes {
-                        Text(String(format: "%.0f min", eta))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.65))
+                    
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            if let stepDist = vm.navManager.nextStepDistance {
+                                Text(stepDist)
+                                    .font(.system(size: 13, weight: .black, design: .rounded))
+                                    .foregroundColor(CockpitTheme.neonCyan)
+                            }
+                            Text("•")
+                                .foregroundColor(.secondary)
+                            Text(destination.name)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                        }
+                        
+                        Text(vm.navManager.nextStepInstruction ?? "Calculating cycling route...")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.white.opacity(0.8))
+                            .lineLimit(1)
+                    }
+                    
+                    Spacer(minLength: 2)
+                    
+                    if let remMiles = vm.navManager.remainingDistanceMiles {
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(String(format: "%.1f mi", remMiles))
+                                .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                .foregroundColor(.white)
+                            if let eta = vm.navManager.estimatedTimeMinutes {
+                                Text(String(format: "%.0f min", eta))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.65))
+                            }
+                        }
                     }
                 }
+            }
+            .buttonStyle(.plain)
+            
+            // Save Destination to Favorites Button
+            Button(action: {
+                if vm.navManager.isFavoritePlace(destination) {
+                    vm.navManager.removeFavoritePlace(destination)
+                    vm.showToast("Removed from Saved Places")
+                } else {
+                    vm.navManager.saveFavoritePlace(destination)
+                    vm.showToast("Saved \(destination.name) to Favorites ★")
+                }
+            }) {
+                Image(systemName: vm.navManager.isFavoritePlace(destination) ? "star.fill" : "star")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(CockpitTheme.neonAmber)
+                    .padding(4)
             }
             
             Button(action: {
                 vm.clearDestinationAndSync()
             }) {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 22))
+                    .font(.system(size: 21))
                     .foregroundColor(.white.opacity(0.6))
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, 9)
         .background(glassCardBackground(cornerRadius: 18))
     }
     
     // MARK: - Speedometer Card
     private var speedometerCard: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(String(format: "%.1f", vm.locationManager.currentSpeedMph))
-                        .font(.system(size: 32, weight: .black, design: .rounded))
+                        .font(.system(size: 30, weight: .black, design: .rounded))
                         .foregroundColor(.white)
                         .contentTransition(.numericText())
                     
                     Text("MPH")
-                        .font(.system(size: 11, weight: .heavy, design: .rounded))
+                        .font(.system(size: 10, weight: .heavy, design: .rounded))
                         .foregroundColor(CockpitTheme.neonCyan)
                 }
                 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Label(vm.locationManager.cardinalHeading, systemImage: "safari.fill")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundColor(.white.opacity(0.75))
                     
                     Text(String(format: "%.0f ft", vm.locationManager.currentAltitudeFeet))
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
                         .foregroundColor(.white.opacity(0.55))
                 }
             }
-            Spacer(minLength: 0)
+            
+            Spacer(minLength: 2)
+            
+            // Quick Settings / Garage Gear Button right in the top cockpit
+            Button(action: {
+                vm.isSettingsSheetPresented = true
+            }) {
+                VStack(spacing: 2) {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(CockpitTheme.neonCyan)
+                    Text("Setup")
+                        .font(.system(size: 8, weight: .bold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.7))
+                }
+                .frame(width: 38, height: 42)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity)
         .background(glassCardBackground(cornerRadius: 20))
     }
@@ -263,24 +351,26 @@ public struct MainDashboardView: View {
         Button(action: {
             vm.isPairingSheetPresented = true
         }) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 ZStack {
                     Circle()
                         .fill(
-                            vm.radioManager.isPaired
-                            ? CockpitTheme.neonGreen.opacity(0.2)
-                            : (vm.radioManager.discoveredRiders.isEmpty ? Color.white.opacity(0.1) : CockpitTheme.neonCyan.opacity(0.22))
+                            vm.isPartnerExceedingDistanceAlert
+                            ? CockpitTheme.neonCoral.opacity(0.28)
+                            : (vm.radioManager.isPaired
+                               ? CockpitTheme.neonGreen.opacity(0.2)
+                               : (vm.radioManager.discoveredRiders.isEmpty ? Color.white.opacity(0.1) : CockpitTheme.neonCyan.opacity(0.22)))
                         )
-                        .frame(width: 42, height: 42)
+                        .frame(width: 40, height: 40)
                     
                     if vm.radioManager.isPaired {
                         Image(systemName: "location.north.fill")
-                            .font(.system(size: 19, weight: .bold))
-                            .foregroundColor(CockpitTheme.neonGreen)
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(vm.isPartnerExceedingDistanceAlert ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
                             .rotationEffect(.degrees(vm.relativeArrowRotation))
                     } else {
-                        Image(systemName: "antenna.radiowaves.left.and.right")
-                            .font(.system(size: 18, weight: .bold))
+                        Image(systemName: "person.2.wave.2.fill")
+                            .font(.system(size: 15, weight: .bold))
                             .foregroundColor(vm.radioManager.discoveredRiders.isEmpty ? CockpitTheme.neonCyan : CockpitTheme.neonGreen)
                     }
                 }
@@ -288,17 +378,21 @@ public struct MainDashboardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(vm.radioManager.isPaired ? CockpitTheme.neonGreen : (vm.radioManager.discoveredRiders.isEmpty ? CockpitTheme.neonCyan : CockpitTheme.neonGreen))
+                            .fill(
+                                vm.isPartnerExceedingDistanceAlert
+                                ? CockpitTheme.neonCoral
+                                : (vm.radioManager.isPaired ? CockpitTheme.neonGreen : (vm.radioManager.discoveredRiders.isEmpty ? CockpitTheme.neonCyan : CockpitTheme.neonGreen))
+                            )
                             .frame(width: 7, height: 7)
                         
                         Text(vm.distanceStringToPartner)
-                            .font(.system(size: 15, weight: .heavy, design: .rounded))
+                            .font(.system(size: 14, weight: .heavy, design: .rounded))
                             .foregroundColor(.white)
                             .lineLimit(1)
                     }
                     
                     Text(vm.partnerRelativePosition)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(vm.radioManager.isPaired ? CockpitTheme.neonGreen : .white.opacity(0.65))
                         .lineLimit(1)
                 }
@@ -306,11 +400,11 @@ public struct MainDashboardView: View {
                 Spacer(minLength: 0)
                 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundColor(.white.opacity(0.4))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity)
             .background(glassCardBackground(cornerRadius: 20))
         }
@@ -326,7 +420,7 @@ public struct MainDashboardView: View {
                 unit: "MI"
             )
             
-             stripDivider
+            stripDivider
             
             computerCell(
                 label: vm.metricsManager.isAutoPaused ? "AUTO-PAUSE" : (vm.metricsManager.isPaused ? "PAUSED" : "RIDE TIME"),
@@ -346,12 +440,13 @@ public struct MainDashboardView: View {
             stripDivider
             
             computerCell(
-                label: "ENERGY",
-                value: String(format: "%.0f", vm.metricsManager.activeCalories),
-                unit: "KCAL"
+                label: "LOGBOOK",
+                value: "\(vm.metricsManager.rideHistory.count)",
+                unit: "RIDES",
+                highlightColor: CockpitTheme.neonCyan
             )
         }
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .padding(.horizontal, 6)
         .background(glassCardBackground(cornerRadius: 16))
     }
@@ -359,7 +454,7 @@ public struct MainDashboardView: View {
     private var stripDivider: some View {
         Rectangle()
             .fill(Color.white.opacity(0.12))
-            .frame(width: 1, height: 24)
+            .frame(width: 1, height: 22)
     }
     
     private func computerCell(label: String, value: String, unit: String, highlightColor: Color = .white) -> some View {
@@ -370,12 +465,12 @@ public struct MainDashboardView: View {
             
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value)
-                    .font(.system(size: 14, weight: .heavy, design: .rounded))
+                    .font(.system(size: 13, weight: .heavy, design: .rounded))
                     .foregroundColor(highlightColor)
                     .contentTransition(.numericText())
                 if !unit.isEmpty {
                     Text(unit)
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .font(.system(size: 8, weight: .bold, design: .rounded))
                         .foregroundColor(.white.opacity(0.55))
                 }
             }
@@ -385,13 +480,60 @@ public struct MainDashboardView: View {
     
     // MARK: - Right-Side Floating Map Action Dock
     private var rightActionDock: some View {
-        VStack(spacing: 10) {
-            // Search Destination
-            floatingDockButton(icon: "magnifyingglass", label: "Search", tint: CockpitTheme.neonCyan) {
-                vm.isSearchSheetPresented = true
+        VStack(spacing: 8) {
+            // 1. Settings & Maintenance Garage
+            floatingDockButton(icon: "gearshape.fill", label: "Settings", tint: CockpitTheme.neonCyan) {
+                vm.isSettingsSheetPresented = true
             }
             
-            // Drop Pin on Map Mode
+            // 2. Partner Management
+            floatingDockButton(
+                icon: "person.2.fill",
+                label: "Partners",
+                tint: vm.radioManager.isPaired ? CockpitTheme.neonGreen : .white
+            ) {
+                vm.isPairingSheetPresented = true
+            }
+            
+            // 3. Home Base (Tap to Route or Set; Long-press to Change Home Address)
+            Button(action: {
+                if vm.navManager.homeBase != nil {
+                    vm.navigateHome()
+                } else {
+                    vm.isSettingsSheetPresented = true
+                }
+            }) {
+                VStack(spacing: 2) {
+                    Image(systemName: vm.navManager.homeBase != nil ? "house.fill" : "house.badge.plus")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(CockpitTheme.neonAmber)
+                    Text("Home")
+                        .font(.system(size: 8, weight: .bold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.75))
+                }
+                .frame(width: 42, height: 42)
+            }
+            .contextMenu {
+                Button {
+                    vm.isSettingsSheetPresented = true
+                } label: {
+                    Label("Edit Home Street Address...", systemImage: "pencil")
+                }
+                Button {
+                    vm.setHomeBaseAsCurrentLocation()
+                } label: {
+                    Label("Use Current GPS as Home Base", systemImage: "location.fill")
+                }
+                if vm.navManager.homeBase != nil {
+                    Button {
+                        vm.navigateHome()
+                    } label: {
+                        Label("Route to Home Base Now", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                    }
+                }
+            }
+            
+            // 4. Interactive Pin Drop
             floatingDockButton(
                 icon: vm.isDropPinModeActive ? "mappin.slash" : "mappin.and.ellipse",
                 label: "Pin",
@@ -403,70 +545,61 @@ public struct MainDashboardView: View {
                 }
             }
             
-            // Home Base (Tap to Route Home / Save if unset; Long-Press to Reset)
-            Button(action: {
-                vm.navigateHome()
-            }) {
+            // 5. Map Style Layer (Standard / Satellite Hybrid / Satellite)
+            floatingDockButton(
+                icon: vm.settings.mapStyle.icon,
+                label: "Map",
+                tint: vm.settings.mapStyle == .standard ? .white : CockpitTheme.neonAmber
+            ) {
+                vm.cycleMapStyle()
+            }
+            
+            // 6. 3D Heading Follow vs North-Up
+            floatingDockButton(
+                icon: vm.settings.followHeadingMode ? "location.north.line.fill" : "location.fill",
+                label: vm.settings.followHeadingMode ? "3D Track" : "Center",
+                tint: CockpitTheme.neonCyan,
+                isActive: vm.settings.followHeadingMode
+            ) {
+                vm.toggleHeadingFollowMode()
+            }
+            
+            // 7. Quick Partner Alert Bell Menu
+            Menu {
+                ForEach(QuickAlertPing.allCases) { ping in
+                    Button {
+                        vm.sendQuickPingToPartner(ping)
+                    } label: {
+                        Label(ping.rawValue, systemImage: ping.icon)
+                    }
+                }
+            } label: {
                 VStack(spacing: 2) {
-                    Image(systemName: vm.navManager.homeBase != nil ? "house.fill" : "house.badge.plus")
-                        .font(.system(size: 16, weight: .bold))
+                    Image(systemName: "bell.and.waves.left.and.right.fill")
+                        .font(.system(size: 15, weight: .bold))
                         .foregroundColor(CockpitTheme.neonAmber)
-                    Text("Home")
+                    Text("Alert")
                         .font(.system(size: 8, weight: .bold, design: .rounded))
                         .foregroundColor(.white.opacity(0.75))
                 }
-                .frame(width: 44, height: 44)
-            }
-            .contextMenu {
-                Button {
-                    vm.setHomeBaseAsCurrentLocation()
-                } label: {
-                    Label("Save Current Location as Home Base", systemImage: "pin.fill")
-                }
-                if vm.navManager.homeBase != nil {
-                    Button {
-                        vm.navigateHome()
-                    } label: {
-                        Label("Navigate to Home Base", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
-                    }
-                }
-            }
-            
-            // Breadcrumb Retrace
-            floatingDockButton(
-                icon: "arrow.uturn.backward",
-                label: "Retrace",
-                tint: vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber : .white,
-                isActive: vm.navManager.isReverseBreadcrumbActive
-            ) {
-                if vm.navManager.isReverseBreadcrumbActive {
-                    vm.clearDestinationAndSync()
-                } else {
-                    vm.navManager.enableReverseBreadcrumbs()
-                    vm.showToast("Breadcrumb Retrace Active")
-                }
-            }
-            
-            // Recenter Map Camera on GPS
-            floatingDockButton(icon: "location.fill", label: "Center", tint: CockpitTheme.neonCyan) {
-                vm.recenterOnUser()
+                .frame(width: 42, height: 42)
             }
         }
-        .padding(6)
-        .background(glassCardBackground(cornerRadius: 24))
+        .padding(5)
+        .background(glassCardBackground(cornerRadius: 22))
     }
     
     private func floatingDockButton(icon: String, label: String, tint: Color, isActive: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 2) {
                 Image(systemName: icon)
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.system(size: 15, weight: .bold))
                     .foregroundColor(isActive ? .black : tint)
                 Text(label)
                     .font(.system(size: 8, weight: .bold, design: .rounded))
                     .foregroundColor(isActive ? .black.opacity(0.8) : .white.opacity(0.75))
             }
-            .frame(width: 44, height: 44)
+            .frame(width: 42, height: 42)
             .background(
                 Circle()
                     .fill(isActive ? tint : Color.clear)
@@ -477,23 +610,23 @@ public struct MainDashboardView: View {
     
     // MARK: - Bottom Control Deck
     private var bottomControlDeck: some View {
-        VStack(spacing: 10) {
-            // Quick Search & Home Base Pill Bar
-            HStack(spacing: 10) {
+        VStack(spacing: 8) {
+            // Quick Search, Saved Places & Home Base Pill Bar
+            HStack(spacing: 8) {
                 Button(action: {
                     vm.isSearchSheetPresented = true
                 }) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 14, weight: .bold))
                             .foregroundColor(CockpitTheme.neonCyan)
                         
-                        Text(vm.navManager.currentDestination?.name ?? "Search destination, address, or trail...")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(vm.navManager.currentDestination != nil ? .white : .white.opacity(0.65))
+                        Text(vm.navManager.currentDestination?.name ?? "Where to? Search address, trail, or saved...")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(vm.navManager.currentDestination != nil ? .white : .white.opacity(0.7))
                             .lineLimit(1)
                         
-                        Spacer()
+                        Spacer(minLength: 2)
                     }
                     .contentShape(Rectangle())
                 }
@@ -516,10 +649,10 @@ public struct MainDashboardView: View {
                     .buttonStyle(.plain)
                 } else {
                     Button(action: {
-                        vm.setHomeBaseAsCurrentLocation()
+                        vm.isSettingsSheetPresented = true
                     }) {
                         HStack(spacing: 4) {
-                            Image(systemName: "pin.fill")
+                            Image(systemName: "house.badge.plus")
                             Text("Set Home")
                         }
                         .font(.system(size: 11, weight: .bold))
@@ -531,12 +664,12 @@ public struct MainDashboardView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
             .background(glassCardBackground(cornerRadius: 18))
             
             // Main Action & Intercom Deck
-            VStack(spacing: 10) {
+            VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     // Start / Pause / Finish Ride Controls
                     if !vm.metricsManager.isRideActive {
@@ -549,8 +682,8 @@ public struct MainDashboardView: View {
                             }
                             .font(.system(size: 13, weight: .heavy, design: .rounded))
                             .foregroundColor(.black)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
                             .background(Capsule().fill(CockpitTheme.neonGreen))
                         }
                     } else {
@@ -561,27 +694,27 @@ public struct MainDashboardView: View {
                                 Image(systemName: vm.metricsManager.isPaused ? "play.fill" : "pause.fill")
                                     .font(.system(size: 13, weight: .heavy))
                                     .foregroundColor(.black)
-                                    .frame(width: 36, height: 34)
+                                    .frame(width: 34, height: 34)
                                     .background(Circle().fill(CockpitTheme.neonAmber))
                             }
                             
                             Button(action: {
                                 vm.startOrEndRide()
                             }) {
-                                HStack(spacing: 5) {
+                                HStack(spacing: 4) {
                                     Image(systemName: "flag.checkered")
                                     Text("Finish")
                                 }
-                                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                .font(.system(size: 12, weight: .heavy, design: .rounded))
                                 .foregroundColor(.white)
-                                .padding(.horizontal, 12)
+                                .padding(.horizontal, 11)
                                 .padding(.vertical, 9)
                                 .background(Capsule().fill(CockpitTheme.neonCoral))
                             }
                         }
                     }
                     
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
                     
                     // Audio Route & Pair Pill
                     Button(action: {
@@ -600,7 +733,7 @@ public struct MainDashboardView: View {
                         .background(Capsule().fill(Color.white.opacity(0.1)))
                     }
                     
-                    // Hands-Free Open Mic Button
+                    // Hands-Free Open Mic Button (With Wind-Gate Indicator)
                     Button(action: {
                         vm.audioManager.toggleOpenMic()
                     }) {
@@ -608,9 +741,9 @@ public struct MainDashboardView: View {
                             Image(systemName: vm.audioManager.isOpenMicEnabled ? "mic.fill" : "mic.slash.fill")
                             Text(vm.audioManager.isOpenMicEnabled ? "Open Mic" : "PTT Only")
                         }
-                        .font(.system(size: 12, weight: .heavy, design: .rounded))
+                        .font(.system(size: 11, weight: .heavy, design: .rounded))
                         .foregroundColor(vm.audioManager.isOpenMicEnabled ? .black : .white)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 11)
                         .padding(.vertical, 9)
                         .background(
                             Capsule()
@@ -622,12 +755,12 @@ public struct MainDashboardView: View {
                 // TACTICAL PUSH-TO-TALK (PTT) BAR WITH LIVE 12-BAND SPECTRUM VISUALIZER
                 tacticalPushToTalkBar
             }
-            .padding(12)
+            .padding(11)
             .background(glassCardBackground(cornerRadius: 24))
         }
     }
     
-    // MARK: - Tactical Push-to-Talk Control (Dedicated Gesture Surface)
+    // MARK: - Tactical Push-to-Talk Control
     private var tacticalPushToTalkBar: some View {
         let isTransmitting = vm.audioManager.isPushToTalkPressed || vm.audioManager.isOpenMicEnabled
         let barColor: Color = vm.audioManager.isPushToTalkPressed
@@ -645,22 +778,22 @@ public struct MainDashboardView: View {
                         )
                 )
             
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 // Live 12-Bar Audio Spectrum Visualizer
                 HStack(spacing: 3) {
                     ForEach(0..<vm.audioManager.audioBands.count, id: \.self) { idx in
                         let level = CGFloat(vm.audioManager.audioBands[idx])
                         Capsule()
                             .fill(isTransmitting ? Color.white : CockpitTheme.neonCyan)
-                            .frame(width: 3.5, height: isTransmitting ? max(8, level * 36) : 10)
+                            .frame(width: 3.5, height: isTransmitting ? max(8, level * 34) : 10)
                             .animation(.easeOut(duration: 0.08), value: level)
                     }
                 }
-                .frame(height: 36)
+                .frame(height: 34)
                 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(pttHeadlineText)
-                        .font(.system(size: 16, weight: .black, design: .rounded))
+                        .font(.system(size: 15, weight: .black, design: .rounded))
                         .foregroundColor(vm.audioManager.isOpenMicEnabled && !vm.audioManager.isPushToTalkPressed ? .black : .white)
                     
                     Text(pttSubtitleText)
@@ -675,14 +808,14 @@ public struct MainDashboardView: View {
                 Spacer()
                 
                 Image(systemName: isTransmitting ? "waveform.circle.fill" : "hand.tap.fill")
-                    .font(.system(size: 26, weight: .bold))
+                    .font(.system(size: 24, weight: .bold))
                     .foregroundColor(vm.audioManager.isOpenMicEnabled && !vm.audioManager.isPushToTalkPressed ? .black : .white)
                     .scaleEffect(isTransmitting ? 1.12 : 1.0)
                     .animation(.spring(response: 0.25, dampingFraction: 0.6), value: isTransmitting)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
         }
-        .frame(height: 60)
+        .frame(height: 56)
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -705,7 +838,7 @@ public struct MainDashboardView: View {
                 return "MIC LIVE • SOLO MONITOR"
             }
         } else if vm.audioManager.isOpenMicEnabled {
-            return "HANDS-FREE INTERCOM ACTIVE"
+            return vm.audioManager.isVoiceGateOpen ? "VOICE GATE OPEN • TRANSMITTING" : "OPEN MIC • WIND GATE STANDBY"
         } else {
             return "HOLD TO TALK"
         }
@@ -713,11 +846,11 @@ public struct MainDashboardView: View {
     
     private var pttSubtitleText: String {
         if vm.audioManager.isPushToTalkPressed {
-            return vm.radioManager.isPaired ? "Release thumb when finished speaking" : "Testing mic levels • Tap Pair to connect rider"
+            return vm.radioManager.isPaired ? "Release thumb when finished speaking" : "Testing mic levels • Tap Partners to connect"
         } else if vm.audioManager.isOpenMicEnabled {
-            return vm.radioManager.isPaired ? "Continuous duplex voice link open" : "Local mic monitor active • Tap Pair to connect"
+            return vm.radioManager.isPaired ? "Auto-transmits when you speak above wind noise" : "Speak to test Wind-Noise Gate • Tap Partners to pair"
         } else {
-            return vm.radioManager.isPaired ? "Connected to \(vm.radioManager.connectedPartnerName ?? "Partner")" : "Works solo (mic test) or paired with partner"
+            return vm.radioManager.isPaired ? "Connected to \(vm.radioManager.connectedPartnerName ?? "Partner")" : "Hold to test mic or talk when paired"
         }
     }
     
@@ -802,6 +935,30 @@ struct HomeBaseMapMarker: View {
     }
 }
 
+struct SavedPlaceMapMarker: View {
+    let name: String
+    var body: some View {
+        VStack(spacing: 2) {
+            ZStack {
+                Circle()
+                    .fill(CockpitTheme.neonCyan)
+                    .frame(width: 26, height: 26)
+                    .shadow(radius: 3)
+                Image(systemName: "star.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.black)
+            }
+            Text(name)
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(Capsule().fill(Color.black.opacity(0.75)))
+        }
+    }
+}
+
 struct DestinationMapMarker: View {
     let name: String
     var body: some View {
@@ -868,7 +1025,421 @@ struct PartnerMapMarker: View {
     }
 }
 
-// MARK: - Destination Search Sheet (Direct Enter Search + Live Autocomplete)
+// MARK: - ⚙️ SETTINGS, HOME ADDRESS & MAINTENANCE GARAGE SHEET
+struct SettingsAndGarageSheet: View {
+    @ObservedObject var vm: BikeSyncViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var isEditingHomeAddress = false
+    @State private var isAddingFavoritePlace = false
+    @State private var editedBikeName: String = ""
+    
+    var body: some View {
+        NavigationStack {
+            List {
+                // 1. HOME BASE ADDRESS MAINTENANCE
+                Section {
+                    if let home = vm.navManager.homeBase {
+                        HStack(spacing: 12) {
+                            Image(systemName: "house.circle.fill")
+                                .font(.system(size: 32))
+                                .foregroundColor(CockpitTheme.neonAmber)
+                            
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Saved Home Base")
+                                    .font(.system(size: 15, weight: .bold))
+                                Text(home.subtitle)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(.secondary)
+                            }
+                            
+                            Spacer()
+                            
+                            Button("Route") {
+                                vm.navigateHome()
+                                dismiss()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(CockpitTheme.neonAmber)
+                            .foregroundColor(.black)
+                        }
+                        .padding(.vertical, 4)
+                    } else {
+                        Text("No Home Base address saved yet.")
+                            .font(.system(size: 14))
+                            .foregroundColor(.secondary)
+                    }
+                    
+                    Button {
+                        isEditingHomeAddress = true
+                    } label: {
+                        Label(vm.navManager.homeBase == nil ? "Type Street Address for Home Base..." : "Change Home Street Address...", systemImage: "magnifyingglass")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(CockpitTheme.neonCyan)
+                    }
+                    
+                    Button {
+                        vm.setHomeBaseAsCurrentLocation()
+                    } label: {
+                        Label("Set Current GPS Position as Home Base", systemImage: "location.fill")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    
+                    if vm.navManager.homeBase != nil {
+                        Button(role: .destructive) {
+                            vm.navManager.clearHomeBase()
+                            vm.showToast("Home Base Cleared")
+                        } label: {
+                            Label("Clear Saved Home Base", systemImage: "trash")
+                        }
+                    }
+                } header: {
+                    Text("Home Base Address")
+                } footer: {
+                    Text("Your Home Base can be any street address, trailhead, or parking spot.")
+                }
+                
+                // 2. SAVED / FAVORITE PLACES
+                Section {
+                    if vm.navManager.savedPlaces.isEmpty {
+                        Text("No saved favorite places yet.")
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(vm.navManager.savedPlaces) { place in
+                            HStack {
+                                Image(systemName: "star.circle.fill")
+                                    .font(.system(size: 22))
+                                    .foregroundColor(CockpitTheme.neonAmber)
+                                
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(place.name)
+                                        .font(.system(size: 15, weight: .semibold))
+                                    if !place.subtitle.isEmpty {
+                                        Text(place.subtitle)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                
+                                Spacer()
+                                
+                                Button("Route") {
+                                    vm.selectDestinationAndSync(place)
+                                    dismiss()
+                                }
+                                .font(.system(size: 12, weight: .bold))
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .onDelete { offsets in
+                            vm.navManager.removeFavoritePlaces(at: offsets)
+                        }
+                    }
+                    
+                    Button {
+                        isAddingFavoritePlace = true
+                    } label: {
+                        Label("Add Favorite Place / Trailhead...", systemImage: "plus.circle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(CockpitTheme.neonCyan)
+                    }
+                } header: {
+                    Text("Saved Places & Trailheads")
+                }
+                
+                // 3. PARTNER MANAGEMENT & DISTANCE ALERTS
+                Section {
+                    HStack {
+                        Text("Your Bike Name")
+                        Spacer()
+                        TextField("Name", text: $editedBikeName)
+                            .multilineTextAlignment(.trailing)
+                            .foregroundColor(CockpitTheme.neonCyan)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                vm.radioManager.updateRiderName(editedBikeName)
+                            }
+                    }
+                    
+                    Picker("Distance Warning Alert", selection: $vm.settings.partnerDistanceAlertFeet) {
+                        Text("Off").tag(0.0)
+                        Text("100 ft apart").tag(100.0)
+                        Text("250 ft apart").tag(250.0)
+                        Text("500 ft apart").tag(500.0)
+                        Text("1,000 ft apart").tag(1000.0)
+                    }
+                    
+                    if !vm.radioManager.savedPartners.isEmpty {
+                        ForEach(vm.radioManager.savedPartners) { partner in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(partner.displayName)
+                                        .font(.system(size: 15, weight: .bold))
+                                    Text(partner.autoReconnect ? "Auto-Reconnect Enabled" : "Manual Pair Only")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(partner.autoReconnect ? CockpitTheme.neonGreen : .secondary)
+                                }
+                                Spacer()
+                                Button(partner.autoReconnect ? "Auto" : "Manual") {
+                                    vm.radioManager.toggleAutoReconnect(for: partner)
+                                }
+                                .buttonStyle(.bordered)
+                                
+                                Button(role: .destructive) {
+                                    vm.radioManager.removeSavedPartner(partner)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundColor(.red)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.leading, 6)
+                            }
+                        }
+                    }
+                    
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            vm.isPairingSheetPresented = true
+                        }
+                    } label: {
+                        Label("Open Partner Scanner & Pairing Hub...", systemImage: "person.2.wave.2.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(CockpitTheme.neonGreen)
+                    }
+                } header: {
+                    Text("Partner Management & Range Alerts")
+                } footer: {
+                    Text("Saved partners with Auto-Reconnect enabled will automatically link up whenever both phones open BikeSync.")
+                }
+                
+                // 4. INTERCOM AUDIO & WIND-NOISE GATE
+                Section {
+                    HStack {
+                        Label("Bluetooth Audio Output", systemImage: "airpodspro")
+                        Spacer()
+                        Text(vm.audioManager.audioRouteDescription)
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                        BluetoothAudioRoutePicker()
+                            .frame(width: 34, height: 34)
+                    }
+                    
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Open-Mic Wind Noise Gate")
+                            Spacer()
+                            Text(String(format: "%.0f%%", vm.settings.openMicWindGateThreshold * 200))
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundColor(CockpitTheme.neonCyan)
+                        }
+                        Slider(value: $vm.settings.openMicWindGateThreshold, in: 0.02...0.45, step: 0.02)
+                            .tint(CockpitTheme.neonCyan)
+                        Text("Increase if heavy bike wind triggers Open Mic while riding.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                    
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Partner Voice Volume Boost")
+                            Spacer()
+                            Text(String(format: "%.0f%%", vm.settings.incomingVoiceVolumeBoost * 100))
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundColor(CockpitTheme.neonGreen)
+                        }
+                        Slider(value: $vm.settings.incomingVoiceVolumeBoost, in: 0.5...2.0, step: 0.1)
+                            .tint(CockpitTheme.neonGreen)
+                    }
+                    .padding(.vertical, 4)
+                    
+                    Toggle("Spoken Voice Alerts", isOn: $vm.settings.voicePromptsEnabled)
+                    Toggle("Walkie-Talkie PTT Chirp Tone", isOn: $vm.settings.walkieChirpEnabled)
+                    Toggle("Mic Loopback Test (Hear Yourself)", isOn: $vm.audioManager.isLoopbackTestEnabled)
+                } header: {
+                    Text("Audio, Headsets & Wind Squelch")
+                }
+                
+                // 5. DISPLAY, MAP & CYCLING COMPUTER
+                Section {
+                    Toggle("Keep Screen Awake During Ride", isOn: $vm.settings.keepScreenAwake)
+                    Toggle("Auto-Pause When Stopped (< 1.5 mph)", isOn: $vm.settings.autoPauseEnabled)
+                    
+                    Picker("Map Display Style", selection: $vm.settings.mapStyle) {
+                        ForEach(MapDisplayStyle.allCases) { style in
+                            Text(style.rawValue).tag(style)
+                        }
+                    }
+                    
+                    Toggle("3D Course-Up Compass Rotation", isOn: $vm.settings.followHeadingMode)
+                    
+                    Stepper(value: $vm.settings.riderWeightLbs, in: 80...350, step: 5) {
+                        HStack {
+                            Text("Rider Weight (Calorie Math)")
+                            Spacer()
+                            Text("\(Int(vm.settings.riderWeightLbs)) lbs")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            vm.isLogbookSheetPresented = true
+                        }
+                    } label: {
+                        Label("View Ride History Logbook (\(vm.metricsManager.rideHistory.count) rides)", systemImage: "clock.arrow.circlepath")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(CockpitTheme.neonCyan)
+                    }
+                } header: {
+                    Text("Map, Screen & Bike Computer")
+                }
+            }
+            .navigationTitle("Settings & Garage")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        if !editedBikeName.isEmpty && editedBikeName != vm.radioManager.myRiderName {
+                            vm.radioManager.updateRiderName(editedBikeName)
+                        }
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                editedBikeName = vm.radioManager.myRiderName
+            }
+            .sheet(isPresented: $isEditingHomeAddress) {
+                AddressPickerSheet(
+                    vm: vm,
+                    title: "Set Home Base Address",
+                    prompt: "Type your home street address..."
+                ) { chosenDest in
+                    vm.navManager.setHomeBaseFromAddress(chosenDest)
+                    vm.showToast("Home Base Updated: \(chosenDest.name)")
+                }
+            }
+            .sheet(isPresented: $isAddingFavoritePlace) {
+                AddressPickerSheet(
+                    vm: vm,
+                    title: "Add Favorite Place",
+                    prompt: "Search trailhead, park, cafe, or address..."
+                ) { chosenDest in
+                    vm.navManager.saveFavoritePlace(chosenDest)
+                    vm.showToast("Saved \(chosenDest.name) to Favorites ★")
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Dedicated Address Picker Sheet (For Setting Home Address or Adding Favorites)
+struct AddressPickerSheet: View {
+    @ObservedObject var vm: BikeSyncViewModel
+    let title: String
+    let prompt: String
+    let onPicked: (NavDestination) -> Void
+    
+    @Environment(\.dismiss) private var dismiss
+    @State private var query: String = ""
+    @FocusState private var isFocused: Bool
+    
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundColor(CockpitTheme.neonAmber)
+                        TextField(prompt, text: $query)
+                            .focused($isFocused)
+                            .submitLabel(.search)
+                            .autocorrectionDisabled()
+                            .onSubmit {
+                                vm.navManager.performDirectSearch(query: query, near: vm.locationManager.effectiveCoordinate)
+                            }
+                            .onChange(of: query) { _, newVal in
+                                vm.navManager.updateSearchQuery(newVal, near: vm.locationManager.effectiveCoordinate)
+                            }
+                        if !query.isEmpty {
+                            Button {
+                                query = ""
+                                vm.navManager.updateSearchQuery("", near: vm.locationManager.effectiveCoordinate)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Color(UIColor.secondarySystemBackground)))
+                    
+                    Button("Search") {
+                        vm.navManager.performDirectSearch(query: query, near: vm.locationManager.effectiveCoordinate)
+                    }
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(CockpitTheme.neonAmber))
+                }
+                .padding(16)
+                
+                List {
+                    Section(vm.navManager.isSearching ? "Searching..." : "Select Address") {
+                        ForEach(vm.navManager.suggestions) { item in
+                            Button {
+                                vm.navManager.resolveSuggestionToDestination(item) { dest in
+                                    onPicked(dest)
+                                    dismiss()
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "mappin.circle.fill")
+                                        .font(.system(size: 22))
+                                        .foregroundColor(CockpitTheme.neonAmber)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundColor(.primary)
+                                        if !item.subtitle.isEmpty {
+                                            Text(item.subtitle)
+                                                .font(.system(size: 12))
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text("Save")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .background(Capsule().fill(CockpitTheme.neonAmber))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+            .onAppear {
+                isFocused = true
+            }
+        }
+    }
+}
+
+// MARK: - Destination Search Sheet (Direct Enter Search + Autocomplete + Saved Places)
 struct DestinationSearchSheet: View {
     @ObservedObject var vm: BikeSyncViewModel
     @Environment(\.dismiss) private var dismiss
@@ -878,7 +1449,6 @@ struct DestinationSearchSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Custom Search Bar with Explicit Search Button
                 HStack(spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
@@ -923,8 +1493,46 @@ struct DestinationSearchSheet: View {
                 .padding(16)
                 
                 List {
-                    // Quick Actions Section
-                    Section("Quick Actions") {
+                    // Quick Actions & Home Base
+                    Section("Home Base & Map Pin") {
+                        if let home = vm.navManager.homeBase {
+                            Button(action: {
+                                vm.navigateHome()
+                                dismiss()
+                            }) {
+                                HStack {
+                                    Image(systemName: "house.circle.fill")
+                                        .font(.system(size: 24))
+                                        .foregroundColor(CockpitTheme.neonAmber)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Route to Home Base")
+                                            .font(.system(size: 15, weight: .bold))
+                                            .foregroundColor(.primary)
+                                        Text(home.subtitle)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("Go")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .background(Capsule().fill(CockpitTheme.neonAmber))
+                                }
+                            }
+                        } else {
+                            Button(action: {
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                    vm.isSettingsSheetPresented = true
+                                }
+                            }) {
+                                Label("Set Up Your Home Base Address...", systemImage: "house.badge.plus")
+                                    .foregroundColor(CockpitTheme.neonAmber)
+                            }
+                        }
+                        
                         Button(action: {
                             dismiss()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -935,30 +1543,40 @@ struct DestinationSearchSheet: View {
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundColor(CockpitTheme.neonCyan)
                         }
-                        
-                        if let home = vm.navManager.homeBase {
-                            Button(action: {
-                                vm.navigateHome()
-                                dismiss()
-                            }) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Label("Navigate to Home Base", systemImage: "house.fill")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundColor(CockpitTheme.neonAmber)
-                                    Text(home.subtitle)
-                                        .font(.system(size: 12))
-                                        .foregroundColor(.secondary)
+                    }
+                    
+                    // Saved Favorite Places
+                    if !vm.navManager.savedPlaces.isEmpty && query.isEmpty {
+                        Section("Saved Places & Trailheads") {
+                            ForEach(vm.navManager.savedPlaces) { place in
+                                Button {
+                                    vm.selectDestinationAndSync(place)
+                                    dismiss()
+                                } label: {
+                                    HStack {
+                                        Image(systemName: "star.circle.fill")
+                                            .font(.system(size: 22))
+                                            .foregroundColor(CockpitTheme.neonAmber)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(place.name)
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundColor(.primary)
+                                            if !place.subtitle.isEmpty {
+                                                Text(place.subtitle)
+                                                    .font(.system(size: 12))
+                                                    .foregroundColor(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                        Text("Route")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundColor(.black)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Capsule().fill(CockpitTheme.neonCyan))
+                                    }
                                 }
                             }
-                        }
-                        
-                        Button(action: {
-                            vm.setHomeBaseAsCurrentLocation()
-                            dismiss()
-                        }) {
-                            Label("Set Current GPS Location as Home Base", systemImage: "pin.fill")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundColor(.primary)
                         }
                     }
                     
@@ -994,39 +1612,56 @@ struct DestinationSearchSheet: View {
                         }
                         
                         ForEach(vm.navManager.suggestions) { item in
-                            Button(action: {
-                                vm.navManager.selectSuggestion(item, from: vm.locationManager.effectiveCoordinate) { dest in
-                                    vm.frameDestination(dest)
-                                    vm.radioManager.broadcastDestination(dest)
-                                    vm.showToast("Routing to \(dest.name)")
-                                }
-                                dismiss()
-                            }) {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "mappin.circle.fill")
-                                        .font(.system(size: 22))
-                                        .foregroundColor(CockpitTheme.neonCoral)
-                                    
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.title)
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundColor(.primary)
-                                        if !item.subtitle.isEmpty {
-                                            Text(item.subtitle)
-                                                .font(.system(size: 12))
-                                                .foregroundColor(.secondary)
-                                        }
+                            HStack(spacing: 10) {
+                                Button(action: {
+                                    vm.navManager.selectSuggestion(item, from: vm.locationManager.effectiveCoordinate) { dest in
+                                        vm.frameDestination(dest)
+                                        vm.radioManager.broadcastDestination(dest)
+                                        vm.showToast("Routing to \(dest.name)")
                                     }
-                                    
-                                    Spacer()
-                                    
-                                    Text("Route")
-                                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                                        .foregroundColor(.black)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Capsule().fill(CockpitTheme.neonCyan))
+                                    dismiss()
+                                }) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "mappin.circle.fill")
+                                            .font(.system(size: 22))
+                                            .foregroundColor(CockpitTheme.neonCoral)
+                                        
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.title)
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundColor(.primary)
+                                            if !item.subtitle.isEmpty {
+                                                Text(item.subtitle)
+                                                    .font(.system(size: 12))
+                                                    .foregroundColor(.secondary)
+                                            }
+                                        }
+                                        
+                                        Spacer()
+                                        
+                                        Text("Route")
+                                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                                            .foregroundColor(.black)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Capsule().fill(CockpitTheme.neonCyan))
+                                    }
                                 }
+                                .buttonStyle(.plain)
+                                
+                                // Quick Save to Favorites button
+                                Button {
+                                    vm.navManager.resolveSuggestionToDestination(item) { dest in
+                                        vm.navManager.saveFavoritePlace(dest)
+                                        vm.showToast("Saved \(dest.name) to Favorites ★")
+                                    }
+                                } label: {
+                                    Image(systemName: "star")
+                                        .font(.system(size: 16, weight: .bold))
+                                        .foregroundColor(CockpitTheme.neonAmber)
+                                        .padding(6)
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -1051,15 +1686,13 @@ struct DestinationSearchSheet: View {
             near: vm.locationManager.effectiveCoordinate,
             autoSelectFirst: autoSelectFirst
         ) { dest in
-            vm.frameDestination(dest)
-            vm.radioManager.broadcastDestination(dest)
-            vm.showToast("Routing to \(dest.name)")
+            vm.selectDestinationAndSync(dest)
             dismiss()
         }
     }
 }
 
-// MARK: - Partner Pairing & Audio Selection Sheet
+// MARK: - 👥 PARTNER PAIRING, SAVED PARTNERS & INTERCOM HUB SHEET
 struct PairingAndAudioSheet: View {
     @ObservedObject var vm: BikeSyncViewModel
     @Environment(\.dismiss) private var dismiss
@@ -1095,7 +1728,23 @@ struct PairingAndAudioSheet: View {
                     }
                 }
                 
-                // 2. Incoming Invitation Alert (if manual accept is used)
+                // 2. Quick Tactical Pings (When Paired)
+                if vm.radioManager.isPaired {
+                    Section("Send Quick Alert Ping to Partner") {
+                        ForEach(QuickAlertPing.allCases) { ping in
+                            Button {
+                                vm.sendQuickPingToPartner(ping)
+                                dismiss()
+                            } label: {
+                                Label(ping.rawValue, systemImage: ping.icon)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(CockpitTheme.neonAmber)
+                            }
+                        }
+                    }
+                }
+                
+                // 3. Incoming Invitation Alert
                 if let invite = vm.radioManager.pendingInvitation {
                     Section("Incoming Pairing Request") {
                         VStack(alignment: .leading, spacing: 10) {
@@ -1118,8 +1767,8 @@ struct PairingAndAudioSheet: View {
                     }
                 }
                 
-                // 3. Select Nearby Cyclist to Pair With
-                Section {
+                // 4. Select Nearby Cyclist to Pair With
+                Section("Nearby Cyclists (Tap to Pair)") {
                     if vm.radioManager.discoveredRiders.isEmpty {
                         HStack(spacing: 12) {
                             ProgressView()
@@ -1142,9 +1791,9 @@ struct PairingAndAudioSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(rider.riderName)
                                         .font(.system(size: 16, weight: .bold))
-                                    Text("Nearby via Peer-to-Peer Radio")
+                                    Text("In Radio Range • Ready to Pair")
                                         .font(.system(size: 12))
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(CockpitTheme.neonGreen)
                                 }
                                 
                                 Spacer()
@@ -1170,12 +1819,47 @@ struct PairingAndAudioSheet: View {
                         Label("Refresh Radar Scan", systemImage: "arrow.clockwise")
                             .font(.system(size: 14, weight: .semibold))
                     }
-                } header: {
-                    Text("Select Rider to Pair With")
                 }
                 
-                // 4. Solo Testing / Virtual Partner Demo
-                Section {
+                // 5. Saved Trusted Partners
+                if !vm.radioManager.savedPartners.isEmpty {
+                    Section {
+                        ForEach(vm.radioManager.savedPartners) { partner in
+                            HStack {
+                                Image(systemName: "person.badge.shield.checkmark.fill")
+                                    .foregroundColor(CockpitTheme.neonGreen)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(partner.displayName)
+                                        .font(.system(size: 15, weight: .bold))
+                                    Text("Last paired \(partner.lastConnectedDate.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Toggle("Auto", isOn: Binding(
+                                    get: { partner.autoReconnect },
+                                    set: { _ in vm.radioManager.toggleAutoReconnect(for: partner) }
+                                ))
+                                .labelsHidden()
+                            }
+                        }
+                    } header: {
+                        Text("Saved Trusted Partners (Auto-Reconnect)")
+                    }
+                }
+                
+                // 6. Solo Testing / Virtual Partner Demo & Bluetooth Audio
+                Section("Solo Verification & Headset Check") {
+                    HStack {
+                        Label("Bluetooth Headset Output", systemImage: "airpodspro")
+                        Spacer()
+                        Text(vm.audioManager.audioRouteDescription)
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                        BluetoothAudioRoutePicker()
+                            .frame(width: 34, height: 34)
+                    }
+                    
                     if !vm.radioManager.isVirtualPartnerActive {
                         Button(action: {
                             vm.radioManager.startVirtualPartner(around: vm.locationManager.effectiveCoordinate)
@@ -1203,11 +1887,9 @@ struct PairingAndAudioSheet: View {
                     
                     Toggle("Mic Loopback Test (Hear Yourself in Headset)", isOn: $vm.audioManager.isLoopbackTestEnabled)
                         .font(.system(size: 14, weight: .medium))
-                } header: {
-                    Text("Solo Verification & Audio Check")
                 }
                 
-                // 5. Your Rider Identity
+                // 7. Your Rider Identity
                 Section("Your Bike Display Name") {
                     HStack {
                         TextField("Your Name (e.g. Jordan)", text: $editedName)
@@ -1228,7 +1910,7 @@ struct PairingAndAudioSheet: View {
                         .font(.system(size: 14))
                 }
             }
-            .navigationTitle("Partner Pairing & Intercom")
+            .navigationTitle("Partners & Intercom")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1247,27 +1929,172 @@ struct PairingAndAudioSheet: View {
     }
 }
 
+// MARK: - 🕒 RIDE HISTORY LOGBOOK SHEET
+struct RideLogbookSheet: View {
+    @ObservedObject var vm: BikeSyncViewModel
+    @Environment(\.dismiss) private var dismiss
+    
+    var body: some View {
+        NavigationStack {
+            List {
+                // Lifetime Stats Header
+                Section("Lifetime Totals") {
+                    HStack(spacing: 12) {
+                        lifetimeStat(label: "RIDES", value: "\(vm.metricsManager.rideHistory.count)")
+                        lifetimeStat(label: "MILES", value: String(format: "%.1f", vm.metricsManager.lifetimeMiles))
+                        lifetimeStat(label: "CLIMB", value: String(format: "%.0f ft", vm.metricsManager.lifetimeElevationFeet))
+                        lifetimeStat(label: "ENERGY", value: String(format: "%.0f kcal", vm.metricsManager.lifetimeCalories))
+                    }
+                    .padding(.vertical, 6)
+                }
+                
+                // Past Rides Log
+                Section("Past Rides") {
+                    if vm.metricsManager.rideHistory.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "bicycle")
+                                .font(.system(size: 30))
+                                .foregroundColor(.secondary)
+                            Text("No completed rides saved yet.")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("Tap 'Start Ride' on the dashboard and 'Finish' when done to log your rides here.")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
+                    } else {
+                        ForEach(vm.metricsManager.rideHistory) { ride in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(ride.date.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.system(size: 14, weight: .bold))
+                                    Spacer()
+                                    Text(String(format: "%.2f mi", ride.distanceMiles))
+                                        .font(.system(size: 16, weight: .black, design: .rounded))
+                                        .foregroundColor(CockpitTheme.neonGreen)
+                                }
+                                
+                                HStack(spacing: 14) {
+                                    Label(ride.movingTimeFormatted, systemImage: "timer")
+                                    Label(String(format: "%.1f mph avg", ride.averageSpeedMph), systemImage: "speedometer")
+                                    Label(String(format: "%.0f kcal", ride.caloriesBurned), systemImage: "flame.fill")
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .onDelete { offsets in
+                            vm.metricsManager.deleteRides(at: offsets)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Ride History Logbook")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+    
+    private func lifetimeStat(label: String, value: String) -> some View {
+        VStack(spacing: 3) {
+            Text(label)
+                .font(.system(size: 9, weight: .heavy, design: .rounded))
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(size: 15, weight: .black, design: .rounded))
+                .foregroundColor(CockpitTheme.neonCyan)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+// MARK: - Turn-by-Turn Route Steps Sheet
+struct RouteStepsListSheet: View {
+    @ObservedObject var vm: BikeSyncViewModel
+    @Environment(\.dismiss) private var dismiss
+    
+    var body: some View {
+        NavigationStack {
+            List {
+                if let dest = vm.navManager.currentDestination {
+                    Section("Destination") {
+                        HStack {
+                            Image(systemName: "flag.checkered.circle.fill")
+                                .font(.system(size: 28))
+                                .foregroundColor(CockpitTheme.neonCoral)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(dest.name)
+                                    .font(.system(size: 16, weight: .bold))
+                                if !dest.subtitle.isEmpty {
+                                    Text(dest.subtitle)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+                
+                Section("Upcoming Turns") {
+                    if vm.navManager.routeSteps.isEmpty {
+                        Text(vm.navManager.nextStepInstruction ?? "Following direct vector compass route.")
+                            .font(.system(size: 14))
+                    } else {
+                        ForEach(vm.navManager.routeSteps) { step in
+                            HStack(spacing: 12) {
+                                Text(step.formattedDistance)
+                                    .font(.system(size: 13, weight: .black, design: .rounded))
+                                    .foregroundColor(CockpitTheme.neonCyan)
+                                    .frame(width: 62, alignment: .leading)
+                                
+                                Text(step.instructions)
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Turn-by-Turn Directions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Completed Ride Summary Sheet
 struct RideSummarySheet: View {
     let summary: CompletedRideSummary
+    let onOpenLogbook: () -> Void
     let onDismiss: () -> Void
     
     var body: some View {
         NavigationStack {
-            VStack(spacing: 20) {
+            VStack(spacing: 18) {
                 VStack(spacing: 6) {
                     Image(systemName: "flag.checkered.circle.fill")
-                        .font(.system(size: 48))
+                        .font(.system(size: 46))
                         .foregroundColor(CockpitTheme.neonGreen)
-                    Text("Ride Completed")
-                        .font(.system(size: 24, weight: .black, design: .rounded))
+                    Text("Ride Saved to Logbook")
+                        .font(.system(size: 22, weight: .black, design: .rounded))
                     Text(summary.date.formatted(date: .abbreviated, time: .shortened))
                         .font(.system(size: 13))
                         .foregroundColor(.secondary)
                 }
-                .padding(.top, 12)
+                .padding(.top, 10)
                 
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
                     summaryCard(title: "DISTANCE", value: String(format: "%.2f mi", summary.distanceMiles))
                     summaryCard(title: "MOVING TIME", value: summary.movingTimeFormatted)
                     summaryCard(title: "AVG SPEED", value: String(format: "%.1f mph", summary.averageSpeedMph))
@@ -1279,13 +2106,24 @@ struct RideSummarySheet: View {
                 
                 Spacer()
                 
-                Button(action: onDismiss) {
-                    Text("Done")
-                        .font(.system(size: 17, weight: .black, design: .rounded))
-                        .foregroundColor(.black)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(RoundedRectangle(cornerRadius: 16).fill(CockpitTheme.neonGreen))
+                HStack(spacing: 12) {
+                    Button(action: onOpenLogbook) {
+                        Text("View All Rides")
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.15)))
+                    }
+                    
+                    Button(action: onDismiss) {
+                        Text("Done")
+                            .font(.system(size: 16, weight: .black, design: .rounded))
+                            .foregroundColor(.black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(RoundedRectangle(cornerRadius: 16).fill(CockpitTheme.neonGreen))
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 16)
@@ -1299,11 +2137,11 @@ struct RideSummarySheet: View {
                 .font(.system(size: 10, weight: .heavy, design: .rounded))
                 .foregroundColor(.secondary)
             Text(value)
-                .font(.system(size: 20, weight: .black, design: .rounded))
+                .font(.system(size: 19, weight: .black, design: .rounded))
                 .foregroundColor(.primary)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
         .background(RoundedRectangle(cornerRadius: 14).fill(Color(UIColor.secondarySystemBackground)))
     }
 }

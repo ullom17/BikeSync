@@ -1,23 +1,62 @@
 import Foundation
 import CoreLocation
 
-/// Destination model for navigation, home base, and peer route syncing
+/// Destination model for navigation, home base, saved places, and peer route syncing
 public struct NavDestination: Codable, Equatable, Hashable, Identifiable {
-    public var id: String { "\(name)-\(latitude)-\(longitude)" }
-    public let name: String
-    public let subtitle: String
+    public var id: String { "\(name)-\(String(format: "%.5f", latitude))-\(String(format: "%.5f", longitude))" }
+    public var name: String
+    public var subtitle: String
     public let latitude: Double
     public let longitude: Double
+    public var categoryIcon: String
     
-    public init(name: String, subtitle: String = "", latitude: Double, longitude: Double) {
+    public init(name: String, subtitle: String = "", latitude: Double, longitude: Double, categoryIcon: String = "mappin.circle.fill") {
         self.name = name
         self.subtitle = subtitle
         self.latitude = latitude
         self.longitude = longitude
+        self.categoryIcon = categoryIcon
     }
     
     public var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+}
+
+/// Saved / Trusted Riding Partner record for automatic reconnection and management
+public struct SavedPartner: Codable, Equatable, Identifiable {
+    public var id: String { displayName }
+    public var displayName: String
+    public var customNickname: String
+    public var lastConnectedDate: Date
+    public var autoReconnect: Bool
+    
+    public init(displayName: String, customNickname: String = "", lastConnectedDate: Date = Date(), autoReconnect: Bool = true) {
+        self.displayName = displayName
+        self.customNickname = customNickname.isEmpty ? displayName : customNickname
+        self.lastConnectedDate = lastConnectedDate
+        self.autoReconnect = autoReconnect
+    }
+}
+
+/// Quick preset tactical alert pings between riders
+public enum QuickAlertPing: String, Codable, CaseIterable, Identifiable {
+    case slowDown = "Slow Down / Hold Up!"
+    case stoppingAhead = "Stopping Ahead"
+    case hazard = "Caution / Hazard Ahead"
+    case checkIn = "Audio Check / Can You Hear Me?"
+    case allGood = "All Good / Keep Rolling 👍"
+    
+    public var id: String { rawValue }
+    
+    public var icon: String {
+        switch self {
+        case .slowDown: return "hand.raised.fill"
+        case .stoppingAhead: return "octagon.fill"
+        case .hazard: return "exclamationmark.triangle.fill"
+        case .checkIn: return "waveform.badge.mic"
+        case .allGood: return "hand.thumbsup.fill"
+        }
     }
 }
 
@@ -63,6 +102,7 @@ public enum BikeSyncMessage: Codable {
     case telemetry(PartnerState)
     case setDestination(NavDestination)
     case clearDestination
+    case quickPing(sender: String, alert: QuickAlertPing)
     case ping(TimeInterval)
     case pong(TimeInterval)
 }

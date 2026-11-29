@@ -31,6 +31,7 @@ public struct RouteStepItem: Identifiable {
 
 public final class NavigationManager: NSObject, ObservableObject {
     @Published public var homeBase: NavDestination?
+    @Published public var savedPlaces: [NavDestination] = []
     @Published public var currentDestination: NavDestination?
     @Published public var activeRoute: MKRoute?
     @Published public var routeCoordinates: [CLLocationCoordinate2D] = []
@@ -55,26 +56,39 @@ public final class NavigationManager: NSObject, ObservableObject {
     private let geocoder = CLGeocoder()
     
     private let homeDefaultsKey = "com.bikesync.homeBase.v2"
+    private let savedPlacesKey = "com.bikesync.savedPlaces.v2"
     private var lastRecordedBreadcrumb: CLLocation?
     
     public override init() {
         super.init()
         loadSavedHomeBase()
+        loadSavedPlaces()
         searchCompleter.delegate = self
         searchCompleter.resultTypes = [.address, .pointOfInterest, .query]
     }
     
-    // MARK: - Home Base Management
-    public func setHomeBase(to coordinate: CLLocationCoordinate2D, name: String = "Home Base", subtitle: String = "Saved Starting Point") {
-        let dest = NavDestination(name: name, subtitle: subtitle, latitude: coordinate.latitude, longitude: coordinate.longitude)
+    // MARK: - Home Base Management (GPS or Any Street Address)
+    public func setHomeBaseFromAddress(_ destination: NavDestination) {
+        let home = NavDestination(
+            name: "Home Base",
+            subtitle: destination.subtitle.isEmpty ? destination.name : "\(destination.name) • \(destination.subtitle)",
+            latitude: destination.latitude,
+            longitude: destination.longitude,
+            categoryIcon: "house.fill"
+        )
+        DispatchQueue.main.async {
+            self.homeBase = home
+        }
+        persistHomeBase(home)
+    }
+    
+    public func setHomeBase(to coordinate: CLLocationCoordinate2D, name: String = "Home Base", subtitle: String = "Saved GPS Location") {
+        let dest = NavDestination(name: name, subtitle: subtitle, latitude: coordinate.latitude, longitude: coordinate.longitude, categoryIcon: "house.fill")
         DispatchQueue.main.async {
             self.homeBase = dest
         }
-        if let encoded = try? JSONEncoder().encode(dest) {
-            UserDefaults.standard.set(encoded, forKey: homeDefaultsKey)
-        }
+        persistHomeBase(dest)
         
-        // Reverse geocode to get real street address for Home Base
         let loc = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
         geocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
             guard let self = self, let pm = placemarks?.first else { return }
@@ -82,14 +96,25 @@ public final class NavigationManager: NSObject, ObservableObject {
             let city = pm.locality ?? ""
             let sub = [street, city].filter { !$0.isEmpty }.joined(separator: ", ")
             if !sub.isEmpty {
-                let updated = NavDestination(name: "Home Base", subtitle: sub, latitude: coordinate.latitude, longitude: coordinate.longitude)
+                let updated = NavDestination(name: "Home Base", subtitle: sub, latitude: coordinate.latitude, longitude: coordinate.longitude, categoryIcon: "house.fill")
                 DispatchQueue.main.async {
                     self.homeBase = updated
                 }
-                if let encoded = try? JSONEncoder().encode(updated) {
-                    UserDefaults.standard.set(encoded, forKey: self.homeDefaultsKey)
-                }
+                self.persistHomeBase(updated)
             }
+        }
+    }
+    
+    public func clearHomeBase() {
+        DispatchQueue.main.async {
+            self.homeBase = nil
+        }
+        UserDefaults.standard.removeObject(forKey: homeDefaultsKey)
+    }
+    
+    private func persistHomeBase(_ dest: NavDestination) {
+        if let encoded = try? JSONEncoder().encode(dest) {
+            UserDefaults.standard.set(encoded, forKey: homeDefaultsKey)
         }
     }
     
@@ -104,6 +129,45 @@ public final class NavigationManager: NSObject, ObservableObject {
         guard let home = homeBase else { return }
         setDestination(home, from: currentLoc)
         completion?(home)
+    }
+    
+    // MARK: - Saved / Favorite Places Management
+    public func saveFavoritePlace(_ place: NavDestination) {
+        DispatchQueue.main.async {
+            if !self.savedPlaces.contains(where: { $0.id == place.id || ($0.name == place.name && abs($0.latitude - place.latitude) < 0.0005) }) {
+                self.savedPlaces.insert(place, at: 0)
+                self.persistSavedPlaces()
+            }
+        }
+    }
+    
+    public func removeFavoritePlace(_ place: NavDestination) {
+        DispatchQueue.main.async {
+            self.savedPlaces.removeAll { $0.id == place.id }
+            self.persistSavedPlaces()
+        }
+    }
+    
+    public func removeFavoritePlaces(at offsets: IndexSet) {
+        savedPlaces.remove(atOffsets: offsets)
+        persistSavedPlaces()
+    }
+    
+    public func isFavoritePlace(_ place: NavDestination) -> Bool {
+        savedPlaces.contains { $0.name == place.name && abs($0.latitude - place.latitude) < 0.0005 }
+    }
+    
+    private func persistSavedPlaces() {
+        if let encoded = try? JSONEncoder().encode(savedPlaces) {
+            UserDefaults.standard.set(encoded, forKey: savedPlacesKey)
+        }
+    }
+    
+    private func loadSavedPlaces() {
+        if let data = UserDefaults.standard.data(forKey: savedPlacesKey),
+           let saved = try? JSONDecoder().decode([NavDestination].self, from: data) {
+            self.savedPlaces = saved
+        }
     }
     
     // MARK: - Pin Drop on Map
@@ -165,9 +229,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         let request = MKDirections.Request()
         request.source = MKMapItem(placemark: MKPlacemark(coordinate: start))
         request.destination = MKMapItem(placemark: MKPlacemark(coordinate: end))
-        if #available(iOS 14.0, *) {
-            request.transportType = .walking // Reliable cycling/trail pathing across all regions
-        }
+        request.transportType = .walking
         
         let directions = MKDirections(request: request)
         directions.calculate { [weak self] response, error in
@@ -178,17 +240,15 @@ public final class NavigationManager: NSObject, ObservableObject {
                 if let route = response?.routes.first {
                     self.activeRoute = route
                     self.routeCoordinates = route.polyline.coordinates
-                    self.remainingDistanceMiles = route.distance * 0.000621371
-                    // Estimate cycling time at ~12 mph average or scaled walking time
                     let miles = route.distance * 0.000621371
+                    self.remainingDistanceMiles = miles
                     self.estimatedTimeMinutes = max(1, (miles / 12.0) * 60.0)
                     
                     let steps = route.steps.filter { !$0.instructions.isEmpty }.map { step in
-                        let stepCoord = step.polyline.coordinate
-                        return RouteStepItem(
+                        RouteStepItem(
                             instructions: step.instructions,
                             distanceFeet: step.distance * 3.28084,
-                            coordinate: stepCoord
+                            coordinate: step.polyline.coordinate
                         )
                     }
                     self.routeSteps = steps
@@ -214,7 +274,6 @@ public final class NavigationManager: NSObject, ObservableObject {
         }
     }
     
-    /// Updates live progress along the active route as the cyclist moves
     public func updateLiveNavigationProgress(userLocation: CLLocation) {
         guard let dest = currentDestination else { return }
         let destLoc = CLLocation(latitude: dest.latitude, longitude: dest.longitude)
@@ -227,7 +286,6 @@ public final class NavigationManager: NSObject, ObservableObject {
             return
         }
         
-        // Check closest upcoming step
         if let firstStep = routeSteps.first {
             let stepLoc = CLLocation(latitude: firstStep.coordinate.latitude, longitude: firstStep.coordinate.longitude)
             let distToStepFeet = userLocation.distance(from: stepLoc) * 3.28084
@@ -256,6 +314,11 @@ public final class NavigationManager: NSObject, ObservableObject {
             breadcrumbs.append(location.coordinate)
             lastRecordedBreadcrumb = location
         }
+    }
+    
+    public func clearBreadcrumbs() {
+        breadcrumbs.removeAll()
+        lastRecordedBreadcrumb = nil
     }
     
     public func enableReverseBreadcrumbs() {
@@ -301,7 +364,6 @@ public final class NavigationManager: NSObject, ObservableObject {
         searchCompleter.queryFragment = trimmed
     }
     
-    /// Triggered when user hits "Search / Enter" on the keyboard or taps the Search button
     public func performDirectSearch(query: String, near center: CLLocationCoordinate2D, autoSelectFirst: Bool = false, onSelected: ((NavDestination) -> Void)? = nil) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -323,7 +385,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         let search = MKLocalSearch(request: request)
         self.currentSearch = search
         
-        search.start { [weak self] response, error in
+        search.start { [weak self] response, _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.isSearching = false
@@ -352,7 +414,6 @@ public final class NavigationManager: NSObject, ObservableObject {
                     self.suggestions = directSuggestions
                     
                     if autoSelectFirst, let firstDest = directSuggestions.first?.directDestination {
-                        self.setDestination(firstDest, from: center)
                         onSelected?(firstDest)
                     }
                 } else {
@@ -362,9 +423,8 @@ public final class NavigationManager: NSObject, ObservableObject {
         }
     }
     
-    public func selectSuggestion(_ item: SearchSuggestionItem, from currentLoc: CLLocationCoordinate2D, completion: @escaping (NavDestination) -> Void) {
+    public func resolveSuggestionToDestination(_ item: SearchSuggestionItem, completion: @escaping (NavDestination) -> Void) {
         if let direct = item.directDestination {
-            setDestination(direct, from: currentLoc)
             completion(direct)
             return
         }
@@ -376,7 +436,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         
         let searchRequest = MKLocalSearch.Request(completion: searchCompletion)
         let search = MKLocalSearch(request: searchRequest)
-        search.start { [weak self] response, error in
+        search.start { [weak self] response, _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.isSearching = false
@@ -392,9 +452,15 @@ public final class NavigationManager: NSObject, ObservableObject {
                     latitude: coord.latitude,
                     longitude: coord.longitude
                 )
-                self.setDestination(dest, from: currentLoc)
                 completion(dest)
             }
+        }
+    }
+    
+    public func selectSuggestion(_ item: SearchSuggestionItem, from currentLoc: CLLocationCoordinate2D, completion: @escaping (NavDestination) -> Void) {
+        resolveSuggestionToDestination(item) { [weak self] dest in
+            self?.setDestination(dest, from: currentLoc)
+            completion(dest)
         }
     }
 }
