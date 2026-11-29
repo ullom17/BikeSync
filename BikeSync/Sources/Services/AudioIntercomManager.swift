@@ -28,7 +28,6 @@ public protocol AudioIntercomDelegate: AnyObject {
 }
 
 public final class AudioIntercomManager: NSObject, ObservableObject {
-    /// Wideband HD Voice Sample Rate (24 kHz)
     public static let sampleRate: Double = 24000.0
     
     @Published public var isOpenMicEnabled: Bool = false
@@ -38,7 +37,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     @Published public var audioRouteDescription: String = "iPhone Speaker"
     @Published public var currentInputLevel: Float = 0.0
     @Published public var audioBands: [Float] = Array(repeating: 0.12, count: 12)
-    /// Delayed Voice Echo Test (records your phrase and plays it back cleanly after you finish speaking so there is zero speaker feedback howl)
     @Published public var isLoopbackTestEnabled: Bool = false
     @Published public var micPermissionGranted: Bool = false
     @Published public var isVoiceGateOpen: Bool = false
@@ -49,17 +47,15 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var isEngineRunning = false
+    private var isMicTapInstalled = false
     
-    // Native Float32 non-interleaved format required by AVAudioEngine's graph mixer
     private let playbackFormat = AVAudioFormat(standardFormatWithSampleRate: AudioIntercomManager.sampleRate, channels: 1)
     
     private var recordedPTTFloats: [Float] = []
     private var recordedNetworkChunks: [Data] = []
-    private var visualSimulationTimer: Timer?
     private var lastVoiceAboveGateTimestamp: TimeInterval = 0
     private var suppressMicCaptureUntil: TimeInterval = 0
-    
-    // Simple state variable for single-pole low-pass warming filter
+    private var lastUIUpdateTimestamp: TimeInterval = 0
     private var lastFilteredSample: Float = 0.0
     
     private let hapticRigid = UIImpactFeedbackGenerator(style: .rigid)
@@ -76,19 +72,27 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         hapticSoft.prepare()
         setupAudioSession()
         monitorAudioRouteChanges()
+        requestMicPermissionOnly()
+    }
+    
+    public func requestMicPermissionOnly() {
+        AVAudioApplication.requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                self?.micPermissionGranted = granted
+            }
+        }
     }
     
     private func setupAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            // Use .default mode instead of .voiceChat so iOS does not force 8kHz narrowband telephone compression or aggressive AGC distortion
             try session.setCategory(
                 .playAndRecord,
                 mode: .default,
                 options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers]
             )
             try session.setPreferredSampleRate(48000.0)
-            try session.setPreferredIOBufferDuration(0.01) // Ultra-clean 10ms hardware buffer
+            try session.setPreferredIOBufferDuration(0.015)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
             checkHeadsetConnection()
         } catch {
@@ -101,11 +105,12 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         hapticRigid.impactOccurred()
         isOpenMicEnabled.toggle()
         if isOpenMicEnabled {
-            ensureAudioEngineStarted()
+            ensureAudioEngineStarted(needMicTap: true)
             playWalkieChirp(rising: true)
         } else {
             playWalkieChirp(rising: false)
             isVoiceGateOpen = false
+            removeMicTapIfIdle()
             resetVisualizer()
         }
     }
@@ -113,9 +118,8 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     public func beginPushToTalk() {
         guard !isPushToTalkPressed else { return }
         hapticRigid.impactOccurred(intensity: 1.0)
-        ensureAudioEngineStarted()
+        ensureAudioEngineStarted(needMicTap: true)
         
-        // Play chirp BEFORE opening mic capture and suppress mic for 110ms so the mic never records the beep!
         suppressMicCaptureUntil = Date().timeIntervalSince1970 + 0.11
         playWalkieChirp(rising: true)
         
@@ -123,7 +127,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         recordedNetworkChunks.removeAll(keepingCapacity: true)
         isPushToTalkPressed = true
         isVoiceGateOpen = true
-        startVisualizerHeartbeat()
     }
     
     public func endPushToTalk() {
@@ -136,7 +139,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         if !isOpenMicEnabled {
             isVoiceGateOpen = false
-            stopVisualizerHeartbeat()
+            removeMicTapIfIdle()
             resetVisualizer()
         }
         
@@ -145,7 +148,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         recordedNetworkChunks.removeAll()
         recordedPTTFloats.removeAll()
         
-        // If user enabled Solo Mic Loopback Test (and not already in Virtual Partner mode which echoes via ViewModel), play back crystal-clear contiguous buffer after 0.35s
         if isLoopbackTestEnabled && !capturedFloats.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.playContiguousFloatSamples(capturedFloats) {}
@@ -155,16 +157,13 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         delegate?.audioIntercomDidFinishPTTTransmission(self, recordedChunks: capturedChunks)
     }
     
-    // MARK: - Audio Engine Lifecycle
-    public func ensureAudioEngineStarted() {
-        AVAudioApplication.requestRecordPermission { [weak self] granted in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.micPermissionGranted = granted
-                if granted && !self.isEngineRunning {
-                    self.startAudioEngine()
-                }
-            }
+    // MARK: - On-Demand Audio Engine & Mic Tap Lifecycle (Zero Idle CPU)
+    public func ensureAudioEngineStarted(needMicTap: Bool = false) {
+        if !isEngineRunning {
+            startAudioEngine()
+        }
+        if needMicTap && !isMicTapInstalled {
+            installMicrophoneTap()
         }
     }
     
@@ -178,49 +177,60 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         self.playerNode = player
         
         engine.attach(player)
-        // Connect using native 32-bit Float format so AVAudioEngine never distorts or glitches buffer boundaries
         engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
-        
-        let inputNode = engine.inputNode
-        let hwFormat = inputNode.inputFormat(forBus: 0)
-        
-        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
-            logger.error("Microphone hardware format invalid: \(hwFormat)")
-            return
-        }
-        
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-            guard let self = self else { return }
-            self.processMicrophoneBuffer(buffer, hardwareSampleRate: hwFormat.sampleRate)
-        }
         
         do {
             try engine.start()
             player.play()
             self.isEngineRunning = true
-            logger.info("HD Audio engine started. HW rate: \(hwFormat.sampleRate) -> Transport rate: \(Self.sampleRate)")
         } catch {
             logger.error("Could not start audio engine: \(error.localizedDescription)")
+        }
+    }
+    
+    private func installMicrophoneTap() {
+        guard isEngineRunning, !isMicTapInstalled, let engine = audioEngine else { return }
+        let inputNode = engine.inputNode
+        let hwFormat = inputNode.inputFormat(forBus: 0)
+        
+        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else { return }
+        
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: hwFormat) { [weak self] buffer, _ in
+            guard let self = self else { return }
+            self.processMicrophoneBuffer(buffer, hardwareSampleRate: hwFormat.sampleRate)
+        }
+        isMicTapInstalled = true
+    }
+    
+    private func removeMicTapIfIdle() {
+        guard !isPushToTalkPressed && !isOpenMicEnabled else { return }
+        if isMicTapInstalled {
+            audioEngine?.inputNode.removeTap(onBus: 0)
+            isMicTapInstalled = false
         }
     }
     
     // MARK: - Anti-Aliased Fractional Resampling & Noise-Gated Capture
     private func processMicrophoneBuffer(_ buffer: AVAudioPCMBuffer, hardwareSampleRate: Double) {
         let now = Date().timeIntervalSince1970
-        // Do not capture microphone audio while walkie-talkie chirp or echo playback is active
         guard now >= suppressMicCaptureUntil && !isPlayingBackAudio else { return }
+        guard isActivelyTransmitting else { return }
         
         let frameLength = Int(buffer.frameLength)
         guard frameLength > 1, let floatData = buffer.floatChannelData?[0] else { return }
         
-        // 1. Compute RMS level for voice gate and spectrum visualizer
+        // Fast RMS calculation (stride by 2 for 2x lower CPU)
         var sumSquares: Float = 0.0
-        for i in 0..<frameLength {
-            let s = floatData[i]
+        var sampleCount: Int = 0
+        var idx = 0
+        while idx < frameLength {
+            let s = floatData[idx]
             sumSquares += s * s
+            sampleCount += 1
+            idx += 2
         }
-        let rms = sqrt(sumSquares / Float(frameLength))
+        let rms = sqrt(sumSquares / Float(max(1, sampleCount)))
         let normalizedLevel = min(1.0, max(0.03, rms * 7.0))
         
         let gateThreshold = AppSettingsManager.shared.openMicWindGateThreshold
@@ -237,24 +247,26 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             }
         }
         
-        if self.isActivelyTransmitting {
+        // Throttle UI spectrum updates to max 10 Hz (every 100ms) so main thread stays ultra-fast
+        if (now - lastUIUpdateTimestamp) >= 0.10 {
+            lastUIUpdateTimestamp = now
             DispatchQueue.main.async {
                 self.currentInputLevel = normalizedLevel
-                self.isVoiceGateOpen = shouldPassGate
+                if self.isVoiceGateOpen != shouldPassGate {
+                    self.isVoiceGateOpen = shouldPassGate
+                }
                 self.updateSpectrumBands(with: shouldPassGate ? normalizedLevel : 0.10)
             }
         }
         
-        guard self.isActivelyTransmitting && shouldPassGate else { return }
+        guard shouldPassGate else { return }
         
-        // 2. High-Quality Anti-Aliased Linear Interpolation Resampling to 24,000 Hz
         let ratio = hardwareSampleRate / Self.sampleRate
         let outSampleCount = Int(Double(frameLength - 1) / ratio)
         guard outSampleCount > 0 else { return }
         
         var resampledFloats = [Float](repeating: 0, count: outSampleCount)
         var int16Packet = [Int16](repeating: 0, count: outSampleCount)
-        
         let kernelRadius = max(1, Int(ratio * 0.5))
         
         for i in 0..<outSampleCount {
@@ -262,7 +274,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             let baseIndex = Int(exactPos)
             let frac = Float(exactPos - Double(baseIndex))
             
-            // Anti-aliasing boxcar pre-average + linear fractional interpolation
             let s0 = floatData[min(frameLength - 1, baseIndex)]
             let s1 = floatData[min(frameLength - 1, baseIndex + 1)]
             var sample = s0 + (s1 - s0) * frac
@@ -271,11 +282,9 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                 sample = (sample * 0.7) + (floatData[baseIndex + 2] * 0.3)
             }
             
-            // Gentle single-pole smoothing + soft knee limiter to prevent digital clipping
             let smoothed = (sample * 0.82) + (lastFilteredSample * 0.18)
             lastFilteredSample = smoothed
             
-            // Soft tanh-like saturation limiter for crisp vocal presence
             let boosted = smoothed * 1.35
             let limited = boosted / (1.0 + abs(boosted) * 0.35)
             let clamped = max(-0.98, min(0.98, limited))
@@ -317,11 +326,9 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             let count = Int(frameCount)
             for i in 0..<count {
                 let normalized = (Float(int16Base[i]) / 32767.0) * boost
-                // Smooth soft-clipper so boosted audio never crackles
                 floatPtr[i] = max(-0.98, min(0.98, normalized))
             }
             
-            // 16-sample micro-ramp at packet edges to eliminate any inter-packet boundary click
             let ramp = min(16, count / 4)
             if ramp > 1 {
                 for r in 0..<ramp {
@@ -338,7 +345,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    /// Concatenates all chunks into a single contiguous, click-free Float32 buffer for smooth playback
     public func playEchoTransmission(chunks: [Data], completion: @escaping () -> Void) {
         guard !chunks.isEmpty else {
             completion()
@@ -386,7 +392,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         pcmBuffer.frameLength = frameCount
         let count = samples.count
-        let fadeSamples = min(300, count / 6) // Smooth 12ms fade-in/out envelope
+        let fadeSamples = min(300, count / 6)
         
         for i in 0..<count {
             var val = samples[i]
@@ -445,21 +451,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    // MARK: - Spectrum Visualizer Helpers
-    private func startVisualizerHeartbeat() {
-        visualSimulationTimer?.invalidate()
-        visualSimulationTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-            guard let self = self, self.isActivelyTransmitting else { return }
-            let base = max(0.22, self.currentInputLevel)
-            self.updateSpectrumBands(with: base)
-        }
-    }
-    
-    private func stopVisualizerHeartbeat() {
-        visualSimulationTimer?.invalidate()
-        visualSimulationTimer = nil
-    }
-    
     private func updateSpectrumBands(with level: Float) {
         var newBands: [Float] = []
         for i in 0..<12 {
@@ -488,7 +479,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     @objc private func handleRouteChange(notification: Notification) {
         DispatchQueue.main.async {
             self.checkHeadsetConnection()
-            // Re-bind audio engine input tap if user connected or disconnected a Bluetooth headset mid-ride
             if self.isEngineRunning {
                 self.restartAudioEngineForRouteChange()
             }
@@ -496,15 +486,21 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     }
     
     private func restartAudioEngineForRouteChange() {
-        audioEngine?.inputNode.removeTap(onBus: 0)
+        let wasTapInstalled = isMicTapInstalled
+        if isMicTapInstalled {
+            audioEngine?.inputNode.removeTap(onBus: 0)
+            isMicTapInstalled = false
+        }
         audioEngine?.stop()
         isEngineRunning = false
         startAudioEngine()
+        if wasTapInstalled {
+            installMicrophoneTap()
+        }
     }
     
     private func checkHeadsetConnection() {
         let session = AVAudioSession.sharedInstance()
-        // If a Bluetooth headset with microphone is available in inputs, prefer it automatically
         if let availableInputs = session.availableInputs {
             if let btInput = availableInputs.first(where: { $0.portType == .bluetoothHFP || $0.portType == .headsetMic }) {
                 try? session.setPreferredInput(btInput)

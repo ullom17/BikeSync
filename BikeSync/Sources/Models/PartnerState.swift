@@ -80,6 +80,7 @@ public struct PartnerState: Codable, Equatable {
     public let riderName: String
     public let latitude: Double
     public let longitude: Double
+    public let horizontalAccuracyMeters: Double
     public let altitude: Double
     public let speedMph: Double
     public let course: Double
@@ -90,6 +91,7 @@ public struct PartnerState: Codable, Equatable {
     public init(
         riderName: String,
         coordinate: CLLocationCoordinate2D,
+        horizontalAccuracyMeters: Double = 5.0,
         altitude: Double,
         speedMph: Double,
         course: Double,
@@ -99,6 +101,7 @@ public struct PartnerState: Codable, Equatable {
         self.riderName = riderName
         self.latitude = coordinate.latitude
         self.longitude = coordinate.longitude
+        self.horizontalAccuracyMeters = max(1.0, horizontalAccuracyMeters)
         self.altitude = altitude
         self.speedMph = speedMph
         self.course = course
@@ -119,6 +122,7 @@ public enum BikeSyncMessage: Codable {
     case syncRidePlan(SharedRidePlan)
     case clearDestination
     case quickPing(sender: String, alert: QuickAlertPing)
+    case calibrateSideBySide
     case ping(TimeInterval)
     case pong(TimeInterval)
 }

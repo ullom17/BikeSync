@@ -29,6 +29,7 @@ public protocol MultipeerRadioDelegate: AnyObject {
     func radioManagerDidReceiveClearDestination(_ manager: MultipeerRadioManager)
     func radioManagerDidLosePartner(_ manager: MultipeerRadioManager, lastCoordinate: CLLocationCoordinate2D?, lastDistanceFeet: Double?)
     func radioManager(_ manager: MultipeerRadioManager, didReceiveQuickPing alert: QuickAlertPing, from sender: String)
+    func radioManagerDidReceiveSideBySideCalibrationRequest(_ manager: MultipeerRadioManager)
 }
 
 public final class MultipeerRadioManager: NSObject, ObservableObject {
@@ -330,6 +331,11 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         sendMessage(.clearDestination)
     }
     
+    public func broadcastSideBySideCalibration() {
+        guard !session.connectedPeers.isEmpty else { return }
+        sendMessage(.calibrateSideBySide)
+    }
+    
     private func sendMessage(_ message: BikeSyncMessage) {
         do {
             let data = try JSONEncoder().encode(message)
@@ -412,6 +418,8 @@ extension MultipeerRadioManager: MCSessionDelegate {
                 case .quickPing(let sender, let alert):
                     self.speakAlert("\(sender) says: \(alert.rawValue)")
                     self.delegate?.radioManager(self, didReceiveQuickPing: alert, from: sender)
+                case .calibrateSideBySide:
+                    self.delegate?.radioManagerDidReceiveSideBySideCalibrationRequest(self)
                 default:
                     break
                 }

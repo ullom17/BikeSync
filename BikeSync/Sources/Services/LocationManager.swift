@@ -1,30 +1,56 @@
 import Foundation
 import CoreLocation
+import CoreBluetooth
 import OSLog
 
 private let logger = Logger(subsystem: "com.bikesync.app", category: "LocationManager")
 
+/// Combines High-Accuracy GPS, Differential GPS Baseline Calibration, and CoreBluetooth BLE RSSI Proximity Ranging
 public final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published public private(set) var userLocation: CLLocation?
-    @Published public private(set) var userHeading: CLHeading?
     @Published public private(set) var currentSpeedMph: Double = 0.0
     @Published public private(set) var currentAltitudeFeet: Double = 0.0
     @Published public private(set) var cardinalHeading: String = "N"
+    @Published public private(set) var currentHeadingDegrees: Double = 0.0
     @Published public private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
     @Published public private(set) var gpsAccuracyFeet: Double = 0.0
     
+    /// Bluetooth LE RSSI estimated distance in feet when partner is within close proximity (0 - 35 ft)
+    @Published public private(set) var bleEstimatedDistanceFeet: Double?
+    @Published public private(set) var latestPartnerRSSI: Int?
+    
     private let locationManager = CLLocationManager()
     
-    /// Fallback coordinate (e.g., Denver/US center) used only if user searches indoors before GPS locks
+    // Differential GPS Calibration Offset (cancels satellite multipath drift when two phones are side-by-side)
+    private var dgpsLatOffset: Double = 0.0
+    private var dgpsLonOffset: Double = 0.0
+    private var hasCalibratedDGPS: Bool = false
+    
+    // CoreBluetooth BLE Proximity Ranging
+    private let bleServiceUUID = CBUUID(string: "B14E594E-C001-4A77-8888-B14E594EC001")
+    private var centralManager: CBCentralManager?
+    private var peripheralManager: CBPeripheralManager?
+    private var smoothedRSSI: Double = -55.0
+    private var lastRSSIUpdateTime: TimeInterval = 0
+    
+    // Throttling timestamps to prevent 60Hz SwiftUI redraw storms
+    private var lastHeadingUIUpdateTime: TimeInterval = 0
+    
     public var effectiveCoordinate: CLLocationCoordinate2D {
         userLocation?.coordinate ?? CLLocationCoordinate2D(latitude: 39.7392, longitude: -104.9903)
+    }
+    
+    public var hasValidGPSFix: Bool {
+        userLocation != nil
     }
     
     public override init() {
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        locationManager.distanceFilter = 1.0
+        // 1.5m distance filter & 5-degree heading filter eliminates 60Hz idle sensor noise
+        locationManager.distanceFilter = 1.5
+        locationManager.headingFilter = 5.0
         locationManager.activityType = .fitness
         locationManager.pausesLocationUpdatesAutomatically = false
         authorizationStatus = locationManager.authorizationStatus
@@ -37,6 +63,7 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         } else if status == .authorizedWhenInUse || status == .authorizedAlways {
             startTracking()
         }
+        startBLEProximityRanging()
     }
     
     private func startTracking() {
@@ -46,6 +73,17 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         }
     }
     
+    // MARK: - CoreBluetooth Close-Range RSSI Ranging
+    public func startBLEProximityRanging() {
+        if centralManager == nil {
+            centralManager = CBCentralManager(delegate: self, queue: .main)
+        }
+        if peripheralManager == nil {
+            peripheralManager = CBPeripheralManager(delegate: self, queue: .main)
+        }
+    }
+    
+    // MARK: - CLLocationManagerDelegate
     public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         DispatchQueue.main.async {
             self.authorizationStatus = manager.authorizationStatus
@@ -56,48 +94,131 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     }
     
     public func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let location = locations.last else { return }
-        DispatchQueue.main.async {
-            self.userLocation = location
-            let speedMps = max(0, location.speed)
-            self.currentSpeedMph = speedMps * 2.23694
-            self.currentAltitudeFeet = location.altitude * 3.28084
-            self.gpsAccuracyFeet = max(0, location.horizontalAccuracy * 3.28084)
-            
-            if self.userHeading == nil && location.course >= 0 {
-                self.cardinalHeading = Self.cardinalDirection(from: location.course)
+        guard let location = locations.last, location.horizontalAccuracy >= 0 else { return }
+        
+        let rawSpeedMps = max(0, location.speed)
+        // Clean deadband below 0.8 mph so stationary GPS drift shows 0.0 MPH
+        let speedMph = rawSpeedMps < 0.35 ? 0.0 : (rawSpeedMps * 2.23694)
+        let altFeet = location.altitude * 3.28084
+        let accFeet = max(3.0, location.horizontalAccuracy * 3.28084)
+        
+        self.userLocation = location
+        if abs(self.currentSpeedMph - speedMph) >= 0.1 || speedMph == 0.0 {
+            self.currentSpeedMph = speedMph
+        }
+        if abs(self.currentAltitudeFeet - altFeet) >= 2.0 {
+            self.currentAltitudeFeet = altFeet
+        }
+        if abs(self.gpsAccuracyFeet - accFeet) >= 2.0 {
+            self.gpsAccuracyFeet = accFeet
+        }
+        
+        if location.course >= 0 && speedMph > 2.5 {
+            self.currentHeadingDegrees = location.course
+            let newCardinal = Self.cardinalDirection(from: location.course)
+            if self.cardinalHeading != newCardinal {
+                self.cardinalHeading = newCardinal
             }
         }
     }
     
     public func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
-        DispatchQueue.main.async {
-            self.userHeading = newHeading
-            let heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
-            if heading >= 0 {
-                self.cardinalHeading = Self.cardinalDirection(from: heading)
+        let now = Date().timeIntervalSince1970
+        // Throttle heading UI updates to max 4 Hz (every 0.25s) so magnetometer never floods SwiftUI
+        guard (now - lastHeadingUIUpdateTime) >= 0.25 else { return }
+        lastHeadingUIUpdateTime = now
+        
+        let heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        guard heading >= 0 else { return }
+        
+        if abs(self.currentHeadingDegrees - heading) >= 4.0 {
+            self.currentHeadingDegrees = heading
+            let newCardinal = Self.cardinalDirection(from: heading)
+            if self.cardinalHeading != newCardinal {
+                self.cardinalHeading = newCardinal
             }
         }
     }
     
-    public var currentHeadingDegrees: Double {
-        if let th = userHeading?.trueHeading, th >= 0 { return th }
-        if let mh = userHeading?.magneticHeading, mh >= 0 { return mh }
-        if let course = userLocation?.course, course >= 0 { return course }
-        return 0.0
+    // MARK: - Differential GPS & BLE Sensor-Fused Partner Distance
+    
+    /// Calibrates the satellite multipath offset between two phones when they are right next to each other (~2 ft)
+    public func calibrateSideBySideOffset(with partnerState: PartnerState) {
+        guard let myLoc = userLocation else { return }
+        dgpsLatOffset = myLoc.coordinate.latitude - partnerState.latitude
+        dgpsLonOffset = myLoc.coordinate.longitude - partnerState.longitude
+        hasCalibratedDGPS = true
+        logger.info("Calibrated Side-by-Side DGPS offset: dLat=\(self.dgpsLatOffset), dLon=\(self.dgpsLonOffset)")
     }
     
-    public func distanceToPartnerInFeet(_ partnerCoord: CLLocationCoordinate2D) -> Double? {
+    public func resetDGPSCalibration() {
+        dgpsLatOffset = 0.0
+        dgpsLonOffset = 0.0
+        hasCalibratedDGPS = false
+    }
+    
+    /// Returns the DGPS-corrected coordinate of the partner
+    public func correctedPartnerCoordinate(for partner: PartnerState) -> CLLocationCoordinate2D {
+        guard hasCalibratedDGPS else { return partner.coordinate }
+        return CLLocationCoordinate2D(
+            latitude: partner.latitude + dgpsLatOffset,
+            longitude: partner.longitude + dgpsLonOffset
+        )
+    }
+    
+    /// Sensor-fused distance in feet combining Differential GPS, GPS Error-Circle Compensation, and BLE RSSI
+    public func fusedDistanceToPartnerInFeet(_ partner: PartnerState, isVirtualDemo: Bool = false) -> Double {
         let baseCoord = effectiveCoordinate
         let myLoc = CLLocation(latitude: baseCoord.latitude, longitude: baseCoord.longitude)
-        let partnerLoc = CLLocation(latitude: partnerCoord.latitude, longitude: partnerCoord.longitude)
-        let meters = myLoc.distance(from: partnerLoc)
-        return meters * 3.28084
+        
+        if isVirtualDemo {
+            let pLoc = CLLocation(latitude: partner.latitude, longitude: partner.longitude)
+            return myLoc.distance(from: pLoc) * 3.28084
+        }
+        
+        // Auto-calibrate initial multipath bias if phones just paired and raw GPS difference is within combined GPS uncertainty circle
+        let rawPartnerLoc = CLLocation(latitude: partner.latitude, longitude: partner.longitude)
+        let rawMeters = myLoc.distance(from: rawPartnerLoc)
+        let myAccMeters = max(2.0, userLocation?.horizontalAccuracy ?? 8.0)
+        let partnerAccMeters = max(2.0, partner.horizontalAccuracyMeters)
+        let combinedUncertaintyMeters = (myAccMeters + partnerAccMeters) * 0.85
+        
+        if !hasCalibratedDGPS && rawMeters <= max(18.0, combinedUncertaintyMeters) && currentSpeedMph < 2.0 && partner.speedMph < 2.0 {
+            // Phones are stationary and inside each other's GPS error circle at pairing time -> auto-zero multipath bias!
+            calibrateSideBySideOffset(with: partner)
+        }
+        
+        let correctedCoord = correctedPartnerCoordinate(for: partner)
+        let correctedPartnerLoc = CLLocation(latitude: correctedCoord.latitude, longitude: correctedCoord.longitude)
+        let dgpsMeters = myLoc.distance(from: correctedPartnerLoc)
+        let dgpsFeet = dgpsMeters * 3.28084
+        
+        // Check if fresh BLE RSSI close-range reading (< 4 seconds old) is available
+        let now = Date().timeIntervalSince1970
+        if let bleFeet = bleEstimatedDistanceFeet, (now - lastRSSIUpdateTime) < 4.5 {
+            if bleFeet < 18.0 && dgpsFeet < 65.0 {
+                // Within close range (< 18 ft), BLE radio signal strength is much more accurate than satellite multipath
+                return max(1.0, (bleFeet * 0.75) + (dgpsFeet * 0.25))
+            } else if bleFeet < 40.0 && dgpsFeet < 80.0 {
+                return (bleFeet * 0.45) + (dgpsFeet * 0.55)
+            }
+        }
+        
+        // Subtract residual GPS noise floor when stationary or inside overlapping accuracy radius
+        let noiseFloorMeters = min(myAccMeters, partnerAccMeters) * 0.65
+        let compensatedMeters = max(0.5, dgpsMeters - (dgpsMeters < combinedUncertaintyMeters ? noiseFloorMeters : 0))
+        return compensatedMeters * 3.28084
+    }
+    
+    public func distanceToCoordinateInFeet(_ coord: CLLocationCoordinate2D) -> Double? {
+        let baseCoord = effectiveCoordinate
+        let myLoc = CLLocation(latitude: baseCoord.latitude, longitude: baseCoord.longitude)
+        let targetLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
+        return myLoc.distance(from: targetLoc) * 3.28084
     }
     
     public func bearingToPartner(_ partnerCoord: CLLocationCoordinate2D) -> Double? {
         let myCoord = effectiveCoordinate
-        
         let lat1 = myCoord.latitude.toRadians()
         let lon1 = myCoord.longitude.toRadians()
         let lat2 = partnerCoord.latitude.toRadians()
@@ -125,6 +246,53 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         let directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
         let index = Int((degrees + 22.5) / 45.0) & 7
         return directions[index]
+    }
+}
+
+// MARK: - CoreBluetooth BLE RSSI Ranging Delegates
+extension LocationManager: CBCentralManagerDelegate, CBPeripheralManagerDelegate {
+    public func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn {
+            central.scanForPeripherals(
+                withServices: [bleServiceUUID],
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+            )
+        }
+    }
+    
+    public func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
+        let rssiVal = RSSI.intValue
+        // Filter out invalid CoreBluetooth 127 RSSI readings
+        guard rssiVal < 0 && rssiVal > -105 else { return }
+        
+        let now = Date().timeIntervalSince1970
+        // Exponential moving average on RSSI
+        if (now - lastRSSIUpdateTime) > 5.0 {
+            smoothedRSSI = Double(rssiVal)
+        } else {
+            smoothedRSSI = (smoothedRSSI * 0.65) + (Double(rssiVal) * 0.35)
+        }
+        lastRSSIUpdateTime = now
+        
+        // Log-distance path loss formula: TxPower at 1 meter (3.28 ft) for iPhone BLE is ~ -54 dBm, path loss exponent n = 2.2
+        let txPower = -54.0
+        let distanceMeters = pow(10.0, (txPower - smoothedRSSI) / (10.0 * 2.2))
+        let distanceFeet = max(1.0, min(150.0, distanceMeters * 3.28084))
+        
+        self.latestPartnerRSSI = Int(smoothedRSSI)
+        if abs((self.bleEstimatedDistanceFeet ?? 0) - distanceFeet) >= 1.0 {
+            self.bleEstimatedDistanceFeet = distanceFeet
+        }
+    }
+    
+    public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        if peripheral.state == .poweredOn {
+            let advertisementData: [String: Any] = [
+                CBAdvertisementDataServiceUUIDsKey: [bleServiceUUID],
+                CBAdvertisementDataLocalNameKey: "BikeSync"
+            ]
+            peripheral.startAdvertising(advertisementData)
+        }
     }
 }
 

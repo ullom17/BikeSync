@@ -7,16 +7,16 @@ import Combine
 import UIKit
 
 public final class BikeSyncViewModel: ObservableObject {
-    @Published public var settings = AppSettingsManager.shared
-    @Published public var radioManager = MultipeerRadioManager()
-    @Published public var audioManager = AudioIntercomManager()
-    @Published public var locationManager = LocationManager()
-    @Published public var metricsManager = RideMetricsManager()
-    @Published public var navManager = NavigationManager()
-    @Published public var healthKit = HealthKitService.shared
+    public let settings = AppSettingsManager.shared
+    public let radioManager = MultipeerRadioManager()
+    public let audioManager = AudioIntercomManager()
+    public let locationManager = LocationManager()
+    public let metricsManager = RideMetricsManager()
+    public let navManager = NavigationManager()
+    public let healthKit = HealthKitService.shared
     
-    // Map Camera & UI Sheets
-    @Published public var mapPosition: MapCameraPosition = .userLocation(fallback: .automatic)
+    // Map Camera (Stays in hardware-accelerated .userLocation follow mode by default)
+    @Published public var mapPosition: MapCameraPosition = .userLocation(followsHeading: false, fallback: .automatic)
     @Published public var isSearchSheetPresented: Bool = false
     @Published public var isPairingSheetPresented: Bool = false
     @Published public var isSettingsSheetPresented: Bool = false
@@ -24,32 +24,38 @@ public final class BikeSyncViewModel: ObservableObject {
     @Published public var isRouteStepsSheetPresented: Bool = false
     @Published public var isDropPinModeActive: Bool = false
     
-    // Partner Telemetry Readouts
+    // Throttled Partner Telemetry Readouts
     @Published public var distanceStringToPartner: String = "Solo Mode"
     @Published public var partnerRelativePosition: String = "Tap to Pair Rider"
     @Published public var relativeArrowRotation: Double = 0.0
     @Published public var isPartnerExceedingDistanceAlert: Bool = false
+    @Published public var displayedPartnerCoordinate: CLLocationCoordinate2D?
+    @Published public var displayedPartnerName: String = "Partner"
+    @Published public var displayedPartnerSpeedMph: Double = 0.0
+    @Published public var displayedPartnerIsTalking: Bool = false
     @Published public var toastBannerMessage: String?
     
     private var telemetryTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
-    private var hasCenteredOnInitialGPS = false
     private var lastDistanceWarningTime: TimeInterval = 0
+    private var lastMapPartnerCoordUpdateTime: TimeInterval = 0
     private let notificationHaptic = UINotificationFeedbackGenerator()
     
-    /// Coordinates for the live Bike-to-Bike dashed tether line on the map
+    /// Coordinates for the live Bike-to-Bike dashed tether line on the map (using DGPS-corrected partner coordinate)
     public var bikeToBikeTetherCoordinates: [CLLocationCoordinate2D] {
-        guard radioManager.isPaired, let partner = radioManager.partnerTelemetry else { return [] }
-        return [locationManager.effectiveCoordinate, partner.coordinate]
+        guard radioManager.isPaired,
+              let myCoord = locationManager.userLocation?.coordinate,
+              let partnerCoord = displayedPartnerCoordinate else { return [] }
+        return [myCoord, partnerCoord]
     }
     
-    /// Midpoint coordinate between both bikes for displaying the floating distance badge on the tether line
     public var bikeToBikeMidpoint: CLLocationCoordinate2D? {
-        guard radioManager.isPaired, let partner = radioManager.partnerTelemetry else { return nil }
-        let myCoord = locationManager.effectiveCoordinate
+        guard radioManager.isPaired,
+              let myCoord = locationManager.userLocation?.coordinate,
+              let partnerCoord = displayedPartnerCoordinate else { return nil }
         return CLLocationCoordinate2D(
-            latitude: (myCoord.latitude + partner.coordinate.latitude) / 2.0,
-            longitude: (myCoord.longitude + partner.coordinate.longitude) / 2.0
+            latitude: (myCoord.latitude + partnerCoord.latitude) / 2.0,
+            longitude: (myCoord.longitude + partnerCoord.longitude) / 2.0
         )
     }
     
@@ -57,41 +63,9 @@ public final class BikeSyncViewModel: ObservableObject {
         radioManager.delegate = self
         audioManager.delegate = self
         
-        forwardChildChanges()
-        
-        navManager.onSpeakTurnInstruction = { [weak self] instruction in
-            self?.radioManager.speakAlert(instruction)
-        }
-        
-        settings.applyIdleTimer()
-        locationManager.requestPermissions()
-        audioManager.ensureAudioEngineStarted()
-        setupTelemetryBroadcastTimer()
-        bindLocationAndPartnerUpdates()
-    }
-    
-    private func forwardChildChanges() {
+        // Only forward low-frequency settings & navigation changes to the main container
+        // High-frequency audio, speedometer, and timer updates are observed directly by their isolated subviews!
         settings.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        
-        radioManager.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        
-        audioManager.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        
-        locationManager.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        
-        metricsManager.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -100,23 +74,35 @@ public final class BikeSyncViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        
+        navManager.onSpeakTurnInstruction = { [weak self] instruction in
+            self?.radioManager.speakAlert(instruction)
+        }
+        
+        settings.applyIdleTimer()
+        mapPosition = .userLocation(followsHeading: settings.followHeadingMode, fallback: .automatic)
+        locationManager.requestPermissions()
+        setupTelemetryBroadcastTimer()
+        bindLocationAndPartnerUpdates()
     }
     
     private func setupTelemetryBroadcastTimer() {
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        // Broadcast telemetry every 0.6s (nearly 3x faster responsiveness for partner movements)
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
             self?.broadcastCurrentTelemetry()
         }
     }
     
     private func broadcastCurrentTelemetry() {
-        let coord = locationManager.effectiveCoordinate
+        guard let loc = locationManager.userLocation else { return }
         UIDevice.current.isBatteryMonitoringEnabled = true
         let battery = max(0.0, UIDevice.current.batteryLevel)
         
         let state = PartnerState(
             riderName: radioManager.myRiderName,
-            coordinate: coord,
-            altitude: locationManager.userLocation?.altitude ?? 0,
+            coordinate: loc.coordinate,
+            horizontalAccuracyMeters: max(1.0, loc.horizontalAccuracy),
+            altitude: loc.altitude,
             speedMph: locationManager.currentSpeedMph,
             course: locationManager.currentHeadingDegrees,
             isTalking: audioManager.isActivelyTransmitting,
@@ -131,42 +117,47 @@ public final class BikeSyncViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] loc in
                 guard let self = self else { return }
-                if !self.hasCenteredOnInitialGPS {
-                    self.hasCenteredOnInitialGPS = true
-                    let region = MKCoordinateRegion(
-                        center: loc.coordinate,
-                        latitudinalMeters: 750,
-                        longitudinalMeters: 750
-                    )
-                    withAnimation(.easeInOut(duration: 0.5)) {
-                        self.mapPosition = .region(region)
-                    }
-                }
                 self.metricsManager.processLocationUpdate(loc)
                 if self.metricsManager.isRideActive {
                     self.navManager.recordBreadcrumb(loc)
                 }
                 self.navManager.updateLiveNavigationProgress(userLocation: loc)
+                self.recalculatePartnerDisplay()
             }
             .store(in: &cancellables)
         
-        Publishers.CombineLatest3(locationManager.$userLocation, radioManager.$partnerTelemetry, radioManager.$connectionState)
+        radioManager.$partnerTelemetry
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _, partner, state in
-                guard let self = self else { return }
-                self.recalculatePartnerDisplay(partner: partner, state: state)
+            .sink { [weak self] _ in
+                self?.recalculatePartnerDisplay()
+            }
+            .store(in: &cancellables)
+        
+        radioManager.$connectionState
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.recalculatePartnerDisplay()
+            }
+            .store(in: &cancellables)
+        
+        radioManager.$discoveredRiders
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.recalculatePartnerDisplay()
             }
             .store(in: &cancellables)
     }
     
-    private func recalculatePartnerDisplay(partner: PartnerState?, state: MCSessionState) {
-        guard let partner = partner, radioManager.isPaired else {
+    public func recalculatePartnerDisplay() {
+        let state = radioManager.connectionState
+        guard let partner = radioManager.partnerTelemetry, radioManager.isPaired else {
             isPartnerExceedingDistanceAlert = false
+            displayedPartnerCoordinate = nil
             if state == .connecting {
                 distanceStringToPartner = "Connecting..."
                 partnerRelativePosition = radioManager.connectedPartnerName ?? "Partner"
             } else if let lastCoord = radioManager.lastKnownPartnerCoordinate,
-                      let lastFeet = locationManager.distanceToPartnerInFeet(lastCoord) {
+                      let lastFeet = locationManager.distanceToCoordinateInFeet(lastCoord) {
                 distanceStringToPartner = String(format: "Lost • %.0f ft", lastFeet)
                 partnerRelativePosition = "Signal Dropped"
             } else {
@@ -177,43 +168,87 @@ public final class BikeSyncViewModel: ObservableObject {
             return
         }
         
-        if let feet = locationManager.distanceToPartnerInFeet(partner.coordinate) {
-            radioManager.updateLastKnownDistance(feet)
-            if feet < 1000 {
-                distanceStringToPartner = String(format: "%.0f ft", feet)
-            } else {
-                distanceStringToPartner = String(format: "%.2f mi", feet / 5280.0)
-            }
-            
-            let threshold = settings.partnerDistanceAlertFeet
-            if threshold > 0 && feet > threshold {
-                isPartnerExceedingDistanceAlert = true
-                let now = Date().timeIntervalSince1970
-                if (now - lastDistanceWarningTime) > 35.0 {
-                    lastDistanceWarningTime = now
-                    showToast("⚠️ \(partner.riderName) is \(Int(feet)) ft away")
-                    radioManager.speakAlert("\(partner.riderName) is \(Int(feet)) feet away.")
-                }
-            } else {
-                isPartnerExceedingDistanceAlert = false
-            }
+        // Use Sensor-Fused Distance (Differential GPS + Accuracy Circle Compensation + BLE RSSI)
+        let feet = locationManager.fusedDistanceToPartnerInFeet(
+            partner,
+            isVirtualDemo: radioManager.isVirtualPartnerActive
+        )
+        radioManager.updateLastKnownDistance(feet)
+        
+        let newDistStr: String
+        if feet <= 5.0 {
+            newDistStr = "< 5 ft"
+        } else if feet < 1000 {
+            newDistStr = String(format: "%.0f ft", feet)
+        } else {
+            newDistStr = String(format: "%.2f mi", feet / 5280.0)
+        }
+        if distanceStringToPartner != newDistStr {
+            distanceStringToPartner = newDistStr
         }
         
-        if let relativeAngle = locationManager.relativeAngleToPartner(partner.coordinate) {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
+        let threshold = settings.partnerDistanceAlertFeet
+        if threshold > 0 && feet > threshold {
+            if !isPartnerExceedingDistanceAlert { isPartnerExceedingDistanceAlert = true }
+            let now = Date().timeIntervalSince1970
+            if (now - lastDistanceWarningTime) > 35.0 {
+                lastDistanceWarningTime = now
+                showToast("⚠️ \(partner.riderName) is \(Int(feet)) ft away")
+                radioManager.speakAlert("\(partner.riderName) is \(Int(feet)) feet away.")
+            }
+        } else if isPartnerExceedingDistanceAlert {
+            isPartnerExceedingDistanceAlert = false
+        }
+        
+        let correctedCoord = radioManager.isVirtualPartnerActive
+            ? partner.coordinate
+            : locationManager.correctedPartnerCoordinate(for: partner)
+        
+        // Throttle Map Marker Coordinate updates to avoid reconstructing Map annotations more than once per second
+        let now = Date().timeIntervalSince1970
+        if displayedPartnerCoordinate == nil || (now - lastMapPartnerCoordUpdateTime) >= 0.8 {
+            lastMapPartnerCoordUpdateTime = now
+            displayedPartnerCoordinate = correctedCoord
+            displayedPartnerName = partner.riderName
+            displayedPartnerSpeedMph = partner.speedMph
+            displayedPartnerIsTalking = partner.isTalking
+        }
+        
+        if feet <= 6.0 && !radioManager.isVirtualPartnerActive {
+            partnerRelativePosition = "Side-by-Side • \(String(format: "%.0f mph", partner.speedMph))"
+        } else if let relativeAngle = locationManager.relativeAngleToPartner(correctedCoord) {
+            if abs(self.relativeArrowRotation - relativeAngle) >= 3.0 {
                 self.relativeArrowRotation = relativeAngle
             }
             
             let speedStr = String(format: "%.0f mph", partner.speedMph)
+            let newPosStr: String
             if relativeAngle > 315 || relativeAngle <= 45 {
-                partnerRelativePosition = "Ahead • \(speedStr)"
+                newPosStr = "Ahead • \(speedStr)"
             } else if relativeAngle > 45 && relativeAngle <= 135 {
-                partnerRelativePosition = "Right • \(speedStr)"
+                newPosStr = "Right • \(speedStr)"
             } else if relativeAngle > 135 && relativeAngle <= 225 {
-                partnerRelativePosition = "Behind • \(speedStr)"
+                newPosStr = "Behind • \(speedStr)"
             } else {
-                partnerRelativePosition = "Left • \(speedStr)"
+                newPosStr = "Left • \(speedStr)"
             }
+            if partnerRelativePosition != newPosStr {
+                partnerRelativePosition = newPosStr
+            }
+        }
+    }
+    
+    /// Zeroes out any GPS multipath discrepancy when the two bikes/phones are right next to each other
+    public func calibrateSideBySideZeroDistance(broadcastToPartner: Bool = true) {
+        if let partner = radioManager.partnerTelemetry {
+            locationManager.calibrateSideBySideOffset(with: partner)
+            recalculatePartnerDisplay()
+            showToast("Calibrated Side-by-Side Distance (< 3 ft)")
+        } else {
+            showToast("Pair with Partner First to Calibrate")
+        }
+        if broadcastToPartner && radioManager.isPaired {
+            radioManager.broadcastSideBySideCalibration()
         }
     }
     
@@ -229,25 +264,23 @@ public final class BikeSyncViewModel: ObservableObject {
             navManager.clearBreadcrumbs()
             metricsManager.startRide()
             healthKit.startCyclingWorkout()
+            recenterOnUser()
             showToast("Ride Started")
         }
     }
     
     // MARK: - Navigation, Ride Plan Sync & Camera Controls
     public func recenterOnUser() {
-        withAnimation(.easeInOut(duration: 0.4)) {
-            mapPosition = .userLocation(followsHeading: settings.followHeadingMode, fallback: .automatic)
-        }
+        mapPosition = .userLocation(followsHeading: settings.followHeadingMode, fallback: .automatic)
     }
     
-    /// Zooms the map camera to frame BOTH your bike and your partner's bike simultaneously
     public func frameBothRidersOnMap() {
-        guard let partnerCoord = radioManager.partnerTelemetry?.coordinate ?? radioManager.lastKnownPartnerCoordinate else {
+        guard let partnerCoord = displayedPartnerCoordinate ?? radioManager.lastKnownPartnerCoordinate,
+              let myCoord = locationManager.userLocation?.coordinate else {
             recenterOnUser()
-            showToast("No Partner Location Available Yet")
+            showToast("Waiting for GPS Lock")
             return
         }
-        let myCoord = locationManager.effectiveCoordinate
         let centerLat = (myCoord.latitude + partnerCoord.latitude) / 2.0
         let centerLon = (myCoord.longitude + partnerCoord.longitude) / 2.0
         let spanLat = max(0.0025, abs(myCoord.latitude - partnerCoord.latitude) * 2.2)
@@ -257,17 +290,13 @@ public final class BikeSyncViewModel: ObservableObject {
             center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
             span: MKCoordinateSpan(latitudeDelta: min(5.0, spanLat), longitudeDelta: min(5.0, spanLon))
         )
-        withAnimation(.easeInOut(duration: 0.55)) {
-            mapPosition = .region(region)
-        }
+        mapPosition = .region(region)
         showToast("Framing Both Bikes on Map")
     }
     
     public func toggleHeadingFollowMode() {
         settings.followHeadingMode.toggle()
-        withAnimation(.easeInOut(duration: 0.4)) {
-            mapPosition = .userLocation(followsHeading: settings.followHeadingMode, fallback: .automatic)
-        }
+        mapPosition = .userLocation(followsHeading: settings.followHeadingMode, fallback: .automatic)
         showToast(settings.followHeadingMode ? "3D Course-Up Compass Active" : "North-Up Map Active")
     }
     
@@ -287,9 +316,7 @@ public final class BikeSyncViewModel: ObservableObject {
             center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
             span: MKCoordinateSpan(latitudeDelta: min(10.0, spanLat), longitudeDelta: min(10.0, spanLon))
         )
-        withAnimation(.easeInOut(duration: 0.6)) {
-            mapPosition = .region(region)
-        }
+        mapPosition = .region(region)
     }
     
     public func setHomeBaseAsCurrentLocation() {
@@ -302,7 +329,7 @@ public final class BikeSyncViewModel: ObservableObject {
         let start = locationManager.effectiveCoordinate
         if navManager.homeBase != nil {
             navManager.navigateToHome(from: start) { [weak self] dest in
-                self?.frameDestination(dest)
+                self?.recenterOnUser()
                 self?.shareCurrentRidePlanWithPartner()
                 self?.showToast("Routing to Home Base")
             }
@@ -316,8 +343,7 @@ public final class BikeSyncViewModel: ObservableObject {
         isDropPinModeActive = false
         let start = locationManager.effectiveCoordinate
         let addAsStop = !navManager.ridePlanStops.isEmpty
-        navManager.dropPin(at: coordinate, from: start, addToPlan: addAsStop) { [weak self] dest in
-            self?.frameDestination(dest)
+        navManager.dropPin(at: coordinate, from: start, addToPlan: addAsStop) { [weak self] _ in
             self?.shareCurrentRidePlanWithPartner()
         }
         showToast(addAsStop ? "Added Pin as Stop #\(navManager.ridePlanStops.count + 1)" : "Dropped Pin • Calculating Route")
@@ -332,19 +358,15 @@ public final class BikeSyncViewModel: ObservableObject {
             navManager.setDestination(dest, from: start)
             showToast("Routing to \(dest.name)")
         }
-        frameDestination(dest)
+        recenterOnUser()
         shareCurrentRidePlanWithPartner()
     }
     
     public func advanceToNextRidePlanStop() {
         navManager.advanceToNextStop(from: locationManager.effectiveCoordinate)
-        if let current = navManager.currentDestination {
-            frameDestination(current)
-        }
         shareCurrentRidePlanWithPartner()
     }
     
-    /// Explicitly pushes the entire active Ride Plan (all stops + active leg) to the paired partner
     public func shareCurrentRidePlanWithPartner() {
         if !navManager.ridePlanStops.isEmpty {
             radioManager.broadcastRidePlan(
@@ -374,14 +396,10 @@ public final class BikeSyncViewModel: ObservableObject {
     }
     
     public func showToast(_ text: String) {
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-            self.toastBannerMessage = text
-        }
+        self.toastBannerMessage = text
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
             if self?.toastBannerMessage == text {
-                withAnimation(.easeOut(duration: 0.25)) {
-                    self?.toastBannerMessage = nil
-                }
+                self?.toastBannerMessage = nil
             }
         }
     }
@@ -391,14 +409,15 @@ public final class BikeSyncViewModel: ObservableObject {
 extension BikeSyncViewModel: MultipeerRadioDelegate {
     public func radioManager(_ manager: MultipeerRadioManager, didChangeState state: MCSessionState, peerName: String?) {
         if state == .connected, let name = peerName {
+            locationManager.resetDGPSCalibration()
             showToast("Paired with \(name)")
-            // Automatically share active Ride Plan when a partner connects mid-ride so both riders are on the same page!
             if !navManager.ridePlanStops.isEmpty || navManager.currentDestination != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                     self?.shareCurrentRidePlanWithPartner()
                 }
             }
         } else if state == .notConnected {
+            locationManager.resetDGPSCalibration()
             showToast("Partner Disconnected")
         }
     }
@@ -412,16 +431,12 @@ extension BikeSyncViewModel: MultipeerRadioDelegate {
     public func radioManager(_ manager: MultipeerRadioManager, didReceiveSyncedDestination destination: NavDestination) {
         let start = locationManager.effectiveCoordinate
         navManager.setDestination(destination, from: start)
-        frameDestination(destination)
         showToast("Partner Synced Route: \(destination.name)")
     }
     
     public func radioManager(_ manager: MultipeerRadioManager, didReceiveSyncedRidePlan plan: SharedRidePlan) {
         let start = locationManager.effectiveCoordinate
         navManager.applySharedRidePlan(plan, from: start)
-        if let activeDest = navManager.currentDestination {
-            frameDestination(activeDest)
-        }
         showToast("📋 \(plan.senderName) Shared Ride Plan (\(plan.stops.count) stop\(plan.stops.count == 1 ? "" : "s"))")
     }
     
@@ -438,6 +453,10 @@ extension BikeSyncViewModel: MultipeerRadioDelegate {
     public func radioManager(_ manager: MultipeerRadioManager, didReceiveQuickPing alert: QuickAlertPing, from sender: String) {
         notificationHaptic.notificationOccurred(.warning)
         showToast("🔔 \(sender): \(alert.rawValue)")
+    }
+    
+    public func radioManagerDidReceiveSideBySideCalibrationRequest(_ manager: MultipeerRadioManager) {
+        calibrateSideBySideZeroDistance(broadcastToPartner: false)
     }
 }
 
