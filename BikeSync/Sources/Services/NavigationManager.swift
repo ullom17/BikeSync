@@ -105,8 +105,10 @@ public final class NavigationManager: NSObject, ObservableObject {
             longitude: destination.longitude,
             categoryIcon: "house.fill"
         )
-        DispatchQueue.main.async {
+        if Thread.isMainThread {
             self.homeBase = home
+        } else {
+            DispatchQueue.main.async { self.homeBase = home }
         }
         persistHomeBase(home)
     }
@@ -169,8 +171,10 @@ public final class NavigationManager: NSObject, ObservableObject {
             longitude: destination.longitude,
             categoryIcon: "briefcase.fill"
         )
-        DispatchQueue.main.async {
+        if Thread.isMainThread {
             self.workBase = work
+        } else {
+            DispatchQueue.main.async { self.workBase = work }
         }
         persistWorkBase(work)
     }
@@ -229,13 +233,18 @@ public final class NavigationManager: NSObject, ObservableObject {
         guard place.name != "Home" && place.name != "Home Base" && place.name != "Work" && place.name != "Dropped Pin" else {
             return
         }
-        DispatchQueue.main.async {
+        let applyUpdate = {
             self.recentSearches.removeAll { $0.name == place.name && abs($0.latitude - place.latitude) < 0.001 }
             self.recentSearches.insert(place, at: 0)
             if self.recentSearches.count > 15 {
                 self.recentSearches = Array(self.recentSearches.prefix(15))
             }
             self.persistRecentSearches()
+        }
+        if Thread.isMainThread {
+            applyUpdate()
+        } else {
+            DispatchQueue.main.async(execute: applyUpdate)
         }
     }
     
@@ -245,8 +254,10 @@ public final class NavigationManager: NSObject, ObservableObject {
     }
     
     public func clearRecentSearches() {
-        DispatchQueue.main.async {
+        if Thread.isMainThread {
             self.recentSearches.removeAll()
+        } else {
+            DispatchQueue.main.async { self.recentSearches.removeAll() }
         }
         UserDefaults.standard.removeObject(forKey: recentSearchesKey)
     }

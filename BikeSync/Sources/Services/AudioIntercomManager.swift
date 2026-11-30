@@ -630,18 +630,8 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     public func playIncomingAudio(data: Data) {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            self.ensurePlaybackEngineOnQueue()
-            guard let playerNode = self.playerNode,
-                  let engine = self.playbackEngine,
-                  engine.isRunning else { return }
-            
             let frameCount = UInt32(data.count / 2)
-            guard frameCount > 0,
-                  let pcmBuffer = AVAudioPCMBuffer(pcmFormat: self.playbackFormat, frameCapacity: frameCount),
-                  let floatPtr = pcmBuffer.floatChannelData?[0] else { return }
-            
-            pcmBuffer.frameLength = frameCount
-            let dynamicGain = self.effectivePlaybackGain
+            guard frameCount > 0 else { return }
             
             let now = Date().timeIntervalSince1970
             let isNewStream = (now - self.lastIncomingAudioTimestamp) > 0.6
@@ -654,31 +644,49 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                 self.currentIncomingPartnerFloats.removeAll(keepingCapacity: true)
                 self.isJitterBuffering = true
                 self.incomingJitterQueue.removeAll(keepingCapacity: true)
-                DispatchQueue.main.async {
-                    self.isReceivingPartnerVoice = true
-                    self.hasLastPartnerMessageToReplay = true
-                }
             }
             
+            // Always save incoming partner audio into the Replay buffer first, even if hardware output is temporarily interrupted!
+            var packetFloats = [Float](repeating: 0, count: Int(frameCount))
             data.withUnsafeBytes { rawPtr in
                 guard let int16Base = rawPtr.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
                 let count = Int(frameCount)
                 for i in 0..<count {
                     let rawFloat = Float(int16Base[i]) / 32767.0
+                    packetFloats[i] = rawFloat
                     if self.currentIncomingPartnerFloats.count < 240_000 {
                         self.currentIncomingPartnerFloats.append(rawFloat)
                     }
-                    let amplified = rawFloat * dynamicGain
-                    floatPtr[i] = max(-0.98, min(0.98, amplified))
                 }
-                
-                let ramp = min(12, count / 4)
-                if ramp > 1 {
-                    for r in 0..<ramp {
-                        let factor = Float(r) / Float(ramp)
-                        floatPtr[r] *= factor
-                        floatPtr[count - 1 - r] *= factor
-                    }
+            }
+            self.lastCompletedPartnerFloats = self.currentIncomingPartnerFloats
+            
+            DispatchQueue.main.async {
+                self.isReceivingPartnerVoice = true
+                self.hasLastPartnerMessageToReplay = true
+            }
+            
+            self.ensurePlaybackEngineOnQueue()
+            guard let playerNode = self.playerNode,
+                  let engine = self.playbackEngine,
+                  engine.isRunning,
+                  let pcmBuffer = AVAudioPCMBuffer(pcmFormat: self.playbackFormat, frameCapacity: frameCount),
+                  let floatPtr = pcmBuffer.floatChannelData?[0] else { return }
+            
+            pcmBuffer.frameLength = frameCount
+            let dynamicGain = self.effectivePlaybackGain
+            let count = Int(frameCount)
+            for i in 0..<count {
+                let amplified = packetFloats[i] * dynamicGain
+                floatPtr[i] = max(-0.98, min(0.98, amplified))
+            }
+            
+            let ramp = min(12, count / 4)
+            if ramp > 1 {
+                for r in 0..<ramp {
+                    let factor = Float(r) / Float(ramp)
+                    floatPtr[r] *= factor
+                    floatPtr[count - 1 - r] *= factor
                 }
             }
             
