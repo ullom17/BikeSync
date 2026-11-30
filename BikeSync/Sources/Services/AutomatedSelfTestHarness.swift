@@ -204,7 +204,7 @@ public final class AutomatedSelfTestHarness {
             vm.audioManager.setIntercomOperatingMode(.pushToTalk)
             
             // Feed a synthetic 24kHz incoming partner audio packet to verify jitter buffer & Replay Last buffer
-            var fakeInt16 = [Int16](repeating: 4500, count: 1200)
+            let fakeInt16 = [Int16](repeating: 4500, count: 1200)
             let fakeAudioData = fakeInt16.withUnsafeBufferPointer { Data(buffer: $0) }
             vm.audioManager.playIncomingAudio(data: fakeAudioData)
             

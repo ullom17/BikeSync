@@ -247,7 +247,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         let session = AVAudioSession.sharedInstance()
         do {
             if isMicHardwareActive {
-                var opts: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
+                var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
                 if AppSettingsManager.shared.backgroundAudioMixMode == .duckMusic {
                     opts.insert(.mixWithOthers)
                     opts.insert(.duckOthers)
@@ -300,7 +300,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         let session = AVAudioSession.sharedInstance()
         do {
-            var opts: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
+            var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
             if AppSettingsManager.shared.backgroundAudioMixMode == .duckMusic {
                 opts.insert(.mixWithOthers)
                 opts.insert(.duckOthers)
