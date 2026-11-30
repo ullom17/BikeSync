@@ -99,7 +99,7 @@ jobs:
             xcrun simctl terminate "$SIM_UDID" com.bikesync.app || true
             sleep 1
             xcrun simctl launch "$SIM_UDID" com.bikesync.app "--autotest-screen=$SCREEN"
-            sleep 3
+            sleep 5
             xcrun simctl io "$SIM_UDID" screenshot "sim-verification/sim-$SCREEN.png"
           done
 

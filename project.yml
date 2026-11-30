@@ -25,6 +25,7 @@ targets:
       path: BikeSync/Resources/Info.plist
       properties:
         CFBundleDisplayName: BikeSync
+        UIUserInterfaceStyle: Dark
         UILaunchScreen:
           UIColorName: ""
         UISupportedInterfaceOrientations:

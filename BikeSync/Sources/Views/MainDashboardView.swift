@@ -1322,17 +1322,18 @@ private struct IsolatedUnifiedRideDataCard: View {
                         .font(.system(size: 8, weight: .heavy, design: .rounded))
                         .foregroundColor(.white.opacity(0.55))
                     if settings.showLiveGradeAndElevationChart {
-                        HStack(spacing: 3) {
-                            Text(String(format: "%.0fft", locationManager.currentAltitudeFeet))
-                                .font(.system(size: 13, weight: .black, design: .rounded))
+                        VStack(spacing: 1) {
+                            Text(String(format: "%.0f ft", locationManager.currentAltitudeFeet))
+                                .font(.system(size: 12, weight: .black, design: .rounded))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                             let grade = locationManager.currentGradePercent
                             Text(String(format: "%+.1f%%", grade))
                                 .font(.system(size: 9, weight: .black, design: .rounded))
                                 .foregroundColor(grade >= 2.5 ? CockpitTheme.neonAmber : (grade <= -2.5 ? CockpitTheme.neonCyan : CockpitTheme.neonGreen))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1.5)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 0.5)
                                 .background(Capsule().fill(Color.white.opacity(0.1)))
                                 .lineLimit(1)
                         }
@@ -1736,7 +1737,7 @@ private struct IsolatedActiveRideBottomDeck: View {
             if audioManager.isMuted {
                 return "🔇 LIVE CALL MUTED • TAP BAR TO UNMUTE"
             }
-            return audioManager.isVoiceGateOpen ? "📞 LIVE CALL • TRANSMITTING YOUR VOICE" : "📞 LIVE BIKE CALL ACTIVE (HANDS-FREE)"
+            return audioManager.isVoiceGateOpen ? "📞 TRANSMITTING YOUR VOICE" : "📞 LIVE CALL ACTIVE (HANDS-FREE)"
         } else {
             let verb = settings.pttTriggerStyle == .tapToLatch ? "1-TAP TO TALK" : "HOLD TO TALK"
             return radioManager.isPaired ? "\(verb) TO \(radioManager.connectedPartnerName?.uppercased() ?? "PARTNER")" : "\(verb) (PTT MODE)"
@@ -1757,7 +1758,7 @@ private struct IsolatedActiveRideBottomDeck: View {
             if audioManager.isMuted {
                 return "Microphone is OFF • You can still hear your partner"
             }
-            return "Speak anytime • 0.38s wind squelch • \(audioManager.audioRouteDescription)"
+            return "Speak anytime • Wind squelch • \(audioManager.audioRouteDescription)"
         } else {
             let headsetHint = settings.headsetButtonPTTEnabled ? " • Or tap Headset button" : ""
             return "Mic is OFF until pressed • \(audioManager.audioRouteDescription)\(headsetHint)"
