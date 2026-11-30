@@ -36,6 +36,7 @@ targets:
         NSMicrophoneUsageDescription: "BikeSync uses the microphone for the walkie-talkie and hands-free intercom with your riding partner."
         NSBluetoothAlwaysUsageDescription: "BikeSync uses Bluetooth to connect directly to your riding partner's phone and your Bluetooth headset without cell service."
         NSBluetoothPeripheralUsageDescription: "BikeSync advertises your presence to your cycling partner over Bluetooth."
+        NSMotionUsageDescription: "BikeSync uses the barometric altimeter and motion sensors to measure real-time hill grade percentage and elevation gain."
         NSLocalNetworkUsageDescription: "BikeSync uses peer-to-peer Wi-Fi and Bluetooth to discover and communicate with your riding partner without cellular coverage."
         NSBonjourServices:
           - "_bikesync._tcp"

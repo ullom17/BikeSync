@@ -220,8 +220,30 @@ public final class AutomatedSelfTestHarness {
                 self.runLiveTwoPeerMultipeerTest(on: vm) { mpPassed, mpDetail in
                     record("6. Live Two-Device MultipeerConnectivity Pairing & Confirmation Handshake", passed: mpPassed, detail: mpDetail)
                     
+                    // 7. Verify Physical Device Info.plist Mandatory Privacy Usage Keys (NSMotionUsageDescription, NSMicrophoneUsageDescription, NSLocalNetworkUsageDescription, NSBonjourServices, etc.)
+                    let info = Bundle.main.infoDictionary ?? [:]
+                    let requiredKeys = [
+                        "NSLocationWhenInUseUsageDescription",
+                        "NSMicrophoneUsageDescription",
+                        "NSBluetoothAlwaysUsageDescription",
+                        "NSMotionUsageDescription",
+                        "NSLocalNetworkUsageDescription"
+                    ]
+                    let missingKeys = requiredKeys.filter { key in
+                        guard let val = info[key] as? String else { return true }
+                        return val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                    let bonjourServices = info["NSBonjourServices"] as? [String] ?? []
+                    let hasBonjour = bonjourServices.contains("_\(MultipeerRadioManager.serviceType)._tcp")
+                    let plistPassed = missingKeys.isEmpty && hasBonjour
+                    record(
+                        "7. Physical Device Info.plist Privacy & Bonjour Guard",
+                        passed: plistPassed,
+                        detail: "MissingPrivacyKeys=\(missingKeys.isEmpty ? "None" : missingKeys.joined(separator: ",")), BonjourService='_\(MultipeerRadioManager.serviceType)._tcp' (\(hasBonjour))"
+                    )
+                    
                     logLines.append("--------------------------------------------------")
-                    logLines.append(failureCount == 0 ? "OVERALL RESULT: ALL 6 FUNCTIONAL SUITES PASSED (0 FAILURES)" : "OVERALL RESULT: FAILED (\(failureCount) FAILURES)")
+                    logLines.append(failureCount == 0 ? "OVERALL RESULT: ALL 7 FUNCTIONAL SUITES PASSED (0 FAILURES)" : "OVERALL RESULT: FAILED (\(failureCount) FAILURES)")
                     
                     let fullReport = logLines.joined(separator: "\n")
                     try? fullReport.write(toFile: reportPath, atomically: true, encoding: .utf8)

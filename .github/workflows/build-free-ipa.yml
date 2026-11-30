@@ -88,7 +88,7 @@ jobs:
           echo ""
           cp "$REPORT_PATH" sim-verification/autotest-report.txt
 
-          if ! grep -q "ALL 6 FUNCTIONAL SUITES PASSED" "$REPORT_PATH"; then
+          if ! grep -q "ALL 7 FUNCTIONAL SUITES PASSED" "$REPORT_PATH"; then
             echo "ERROR: One or more functional verification checks failed in the iOS Simulator!"
             exit 1
           fi
