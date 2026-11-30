@@ -254,7 +254,8 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                 } else if AppSettingsManager.shared.backgroundAudioMixMode == .playOver {
                     opts.insert(.mixWithOthers)
                 }
-                try session.setCategory(.playAndRecord, mode: .default, options: opts)
+                // Use .voiceChat mode when mic is active to engage Apple's hardware Acoustic Echo Canceller (AEC) & Voice Isolation DSP
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: opts)
             } else {
                 try session.setCategory(.playback, mode: .default, options: playbackCategoryOptionsForUserSetting())
             }
@@ -304,7 +305,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             } else if AppSettingsManager.shared.backgroundAudioMixMode == .playOver {
                 opts.insert(.mixWithOthers)
             }
-            try session.setCategory(.playAndRecord, mode: .default, options: opts)
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: opts)
             try session.setPreferredSampleRate(48000.0)
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
@@ -556,8 +557,12 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                 }
             }
         } else if isOpenMicFlag && !isMuted {
-            // Fast-Attack (immediate), Fast-Release (0.38s tail) Smart Wind Squelch for Live Bike Call mode
-            if normalizedLevel >= gateThreshold {
+            // If using the built-in iPhone speaker (no headset) while partner voice is actively playing out loud,
+            // prevent speaker-to-mic acoustic feedback loop; when wearing a headset, full-duplex simultaneous speech is allowed!
+            if isReceivingPartnerVoice && !isHeadsetConnected {
+                shouldPassGate = false
+            } else if normalizedLevel >= gateThreshold {
+                // Fast-Attack (immediate), Fast-Release (0.38s tail) Smart Wind Squelch for Live Bike Call mode
                 lastVoiceAboveGateTimestamp = now
                 shouldPassGate = true
             } else if (now - lastVoiceAboveGateTimestamp) < 0.38 {

@@ -247,8 +247,13 @@ public struct MainDashboardView: View {
         .alert(
             "Incoming Pairing Request",
             isPresented: Binding(
-                get: { vm.radioManager.pendingInvitation != nil },
-                set: { if !$0 { vm.radioManager.respondToInvitation(accept: false) } }
+                get: {
+                    vm.radioManager.pendingInvitation != nil
+                        && !vm.isPairingSheetPresented
+                        && !vm.isSettingsSheetPresented
+                        && !vm.isSearchSheetPresented
+                },
+                set: { _ in }
             ),
             presenting: vm.radioManager.pendingInvitation
         ) { _ in
@@ -329,7 +334,14 @@ public struct MainDashboardView: View {
                         
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 5) {
-                                if vm.navManager.ridePlanStops.count > 1 {
+                                if vm.navManager.isOffCourse {
+                                    Text("OFF COURSE")
+                                        .font(.system(size: 10, weight: .black, design: .rounded))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(CockpitTheme.neonCoral))
+                                } else if vm.navManager.ridePlanStops.count > 1 {
                                     Text("STOP \(vm.navManager.activeStopIndex + 1)/\(vm.navManager.ridePlanStops.count)")
                                         .font(.system(size: 10, weight: .black, design: .rounded))
                                         .foregroundColor(.black)
@@ -340,7 +352,7 @@ public struct MainDashboardView: View {
                                 if let stepDist = vm.navManager.nextStepDistance {
                                     Text(stepDist)
                                         .font(.system(size: 13, weight: .black, design: .rounded))
-                                        .foregroundColor(CockpitTheme.neonCyan)
+                                        .foregroundColor(vm.navManager.isOffCourse ? CockpitTheme.neonCoral : CockpitTheme.neonCyan)
                                 }
                                 Text("•")
                                     .foregroundColor(.secondary)
@@ -350,9 +362,9 @@ public struct MainDashboardView: View {
                                     .lineLimit(1)
                             }
                             
-                            Text(vm.navManager.nextStepInstruction ?? "Calculating cycling route...")
+                            Text(vm.navManager.isOffCourse ? "⚠️ Off course — recalculating route..." : (vm.navManager.nextStepInstruction ?? "Calculating cycling route..."))
                                 .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.white.opacity(0.8))
+                                .foregroundColor(vm.navManager.isOffCourse ? CockpitTheme.neonCoral : .white.opacity(0.8))
                                 .lineLimit(1)
                         }
                         
@@ -410,57 +422,6 @@ public struct MainDashboardView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(glassCardBackground(cornerRadius: 18))
-    }
-    
-    // MARK: - Speedometer Card
-    private var speedometerCard: some View {
-        HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(String(format: "%.1f", vm.locationManager.currentSpeedMph))
-                        .font(.system(size: 30, weight: .black, design: .rounded))
-                        .foregroundColor(.white)
-                        .contentTransition(.numericText())
-                    
-                    Text("MPH")
-                        .font(.system(size: 10, weight: .heavy, design: .rounded))
-                        .foregroundColor(CockpitTheme.neonCyan)
-                }
-                
-                HStack(spacing: 6) {
-                    Label(vm.locationManager.cardinalHeading, systemImage: "safari.fill")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.75))
-                    
-                    Text(String(format: "%.0f ft", vm.locationManager.currentAltitudeFeet))
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.55))
-                }
-            }
-            
-            Spacer(minLength: 2)
-            
-            // Quick Settings / Garage Gear Button right in the top cockpit
-            Button(action: {
-                vm.isSettingsSheetPresented = true
-            }) {
-                VStack(spacing: 2) {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(CockpitTheme.neonCyan)
-                    Text("Setup")
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.7))
-                }
-                .frame(width: 38, height: 42)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity)
-        .background(glassCardBackground(cornerRadius: 20))
     }
     
     // MARK: - Partner Radar & Pairing Card
@@ -563,73 +524,6 @@ public struct MainDashboardView: View {
             .background(glassCardBackground(cornerRadius: 20))
         }
         .buttonStyle(.plain)
-    }
-    
-    // MARK: - 4-Metric Cycling Computer Strip
-    private var rideComputerStrip: some View {
-        HStack(spacing: 0) {
-            computerCell(
-                label: "DISTANCE",
-                value: String(format: "%.2f", vm.metricsManager.totalDistanceMiles),
-                unit: "MI"
-            )
-            
-            stripDivider
-            
-            computerCell(
-                label: vm.metricsManager.isAutoPaused ? "AUTO-PAUSE" : (vm.metricsManager.isPaused ? "PAUSED" : "RIDE TIME"),
-                value: vm.metricsManager.formattedMovingTime,
-                unit: "",
-                highlightColor: (vm.metricsManager.isAutoPaused || vm.metricsManager.isPaused) ? CockpitTheme.neonAmber : .white
-            )
-            
-            stripDivider
-            
-            computerCell(
-                label: "AVG / MAX",
-                value: String(format: "%.1f / %.0f", vm.metricsManager.averageSpeedMph, vm.metricsManager.maxSpeedMph),
-                unit: "MPH"
-            )
-            
-            stripDivider
-            
-            computerCell(
-                label: "LOGBOOK",
-                value: "\(vm.metricsManager.rideHistory.count)",
-                unit: "RIDES",
-                highlightColor: CockpitTheme.neonCyan
-            )
-        }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 6)
-        .background(glassCardBackground(cornerRadius: 16))
-    }
-    
-    private var stripDivider: some View {
-        Rectangle()
-            .fill(Color.white.opacity(0.12))
-            .frame(width: 1, height: 22)
-    }
-    
-    private func computerCell(label: String, value: String, unit: String, highlightColor: Color = .white) -> some View {
-        VStack(spacing: 2) {
-            Text(label)
-                .font(.system(size: 9, weight: .heavy, design: .rounded))
-                .foregroundColor(highlightColor == .white ? .white.opacity(0.55) : highlightColor)
-            
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(value)
-                    .font(.system(size: 13, weight: .heavy, design: .rounded))
-                    .foregroundColor(highlightColor)
-                    .contentTransition(.numericText())
-                if !unit.isEmpty {
-                    Text(unit)
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.55))
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
     }
     
     // MARK: - Right-Side Floating Map Action Dock (Ride with GPS Style Zoom + Heading/North Toggle)
@@ -816,100 +710,6 @@ public struct MainDashboardView: View {
             )
             .padding(11)
             .background(glassCardBackground(cornerRadius: 24))
-        }
-    }
-    
-    // MARK: - Tactical Push-to-Talk Control
-    private var tacticalPushToTalkBar: some View {
-        let isTransmitting = vm.audioManager.isPushToTalkPressed || vm.audioManager.isOpenMicEnabled
-        let barColor: Color = vm.audioManager.isPushToTalkPressed
-            ? CockpitTheme.neonCoral
-            : (vm.audioManager.isOpenMicEnabled ? CockpitTheme.neonGreen : CockpitTheme.neonCyan.opacity(0.22))
-        
-        return ZStack {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(barColor)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(
-                            isTransmitting ? Color.white.opacity(0.6) : CockpitTheme.neonCyan.opacity(0.55),
-                            lineWidth: isTransmitting ? 2 : 1.2
-                        )
-                )
-            
-            HStack(spacing: 12) {
-                // Live 12-Bar Audio Spectrum Visualizer
-                HStack(spacing: 3) {
-                    ForEach(0..<vm.audioManager.audioBands.count, id: \.self) { idx in
-                        let level = CGFloat(vm.audioManager.audioBands[idx])
-                        Capsule()
-                            .fill(isTransmitting ? Color.white : CockpitTheme.neonCyan)
-                            .frame(width: 3.5, height: isTransmitting ? max(8, level * 34) : 10)
-                            .animation(.easeOut(duration: 0.08), value: level)
-                    }
-                }
-                .frame(height: 34)
-                
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(pttHeadlineText)
-                        .font(.system(size: 15, weight: .black, design: .rounded))
-                        .foregroundColor(vm.audioManager.isOpenMicEnabled && !vm.audioManager.isPushToTalkPressed ? .black : .white)
-                    
-                    Text(pttSubtitleText)
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundColor(
-                            vm.audioManager.isOpenMicEnabled && !vm.audioManager.isPushToTalkPressed
-                            ? .black.opacity(0.75)
-                            : .white.opacity(0.75)
-                        )
-                }
-                
-                Spacer()
-                
-                Image(systemName: isTransmitting ? "waveform.circle.fill" : "hand.tap.fill")
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundColor(vm.audioManager.isOpenMicEnabled && !vm.audioManager.isPushToTalkPressed ? .black : .white)
-                    .scaleEffect(isTransmitting ? 1.12 : 1.0)
-                    .animation(.spring(response: 0.25, dampingFraction: 0.6), value: isTransmitting)
-            }
-            .padding(.horizontal, 14)
-        }
-        .frame(height: 56)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if !vm.audioManager.isPushToTalkPressed {
-                        vm.audioManager.beginPushToTalk()
-                    }
-                }
-                .onEnded { _ in
-                    vm.audioManager.endPushToTalk()
-                }
-        )
-    }
-    
-    private var pttHeadlineText: String {
-        if vm.audioManager.isPushToTalkPressed {
-            if let partner = vm.radioManager.connectedPartnerName {
-                return "TRANSMITTING TO \(partner.uppercased())"
-            } else {
-                return "MIC LIVE • SOLO MONITOR"
-            }
-        } else if vm.audioManager.isOpenMicEnabled {
-            return vm.audioManager.isVoiceGateOpen ? "VOICE GATE OPEN • TRANSMITTING" : "OPEN MIC • WIND GATE STANDBY"
-        } else {
-            return "HOLD TO TALK"
-        }
-    }
-    
-    private var pttSubtitleText: String {
-        if vm.audioManager.isPushToTalkPressed {
-            return vm.radioManager.isPaired ? "Release thumb when finished speaking" : "Testing mic levels • Tap Partners to connect"
-        } else if vm.audioManager.isOpenMicEnabled {
-            return vm.radioManager.isPaired ? "Auto-transmits when you speak above wind noise" : "Speak to test Wind-Noise Gate • Tap Partners to pair"
-        } else {
-            return vm.radioManager.isPaired ? "Connected to \(vm.radioManager.connectedPartnerName ?? "Partner")" : "Hold to test mic or talk when paired"
         }
     }
     
@@ -2998,6 +2798,23 @@ struct PairingAndAudioSheet: View {
             }
             .onAppear {
                 editedName = radioManager.myRiderName
+            }
+            .alert(
+                "Incoming Pairing Request",
+                isPresented: Binding(
+                    get: { radioManager.pendingInvitation != nil },
+                    set: { _ in }
+                ),
+                presenting: radioManager.pendingInvitation
+            ) { _ in
+                Button("Accept & Pair") {
+                    radioManager.respondToInvitation(accept: true)
+                }
+                Button("Decline", role: .cancel) {
+                    radioManager.respondToInvitation(accept: false)
+                }
+            } message: { invite in
+                Text("\(invite.riderName) wants to connect with you for live voice intercom and partner radar.")
             }
         }
     }

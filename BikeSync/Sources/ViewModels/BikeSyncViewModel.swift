@@ -43,6 +43,8 @@ public final class BikeSyncViewModel: ObservableObject {
     private var lastBatteryWarningLevel: Int = 100
     private var lastMapPartnerCoordUpdateTime: TimeInterval = 0
     private var hasSnappedToInitialTrailZoom: Bool = false
+    /// True when the map camera should continuously follow the rider at their chosen trail zoom level
+    public var isCameraFollowingUser: Bool = true
     /// Default trail-level camera altitude distance in meters (~380m = detailed trail & street view, 3x closer than standard city zoom)
     public var currentCameraDistanceMeters: Double = 380.0
     private let notificationHaptic = UINotificationFeedbackGenerator()
@@ -141,6 +143,9 @@ public final class BikeSyncViewModel: ObservableObject {
                 guard let self = self else { return }
                 if !self.hasSnappedToInitialTrailZoom && loc.horizontalAccuracy > 0 && loc.horizontalAccuracy < 100 {
                     self.hasSnappedToInitialTrailZoom = true
+                    self.isCameraFollowingUser = true
+                    self.applyTrailZoomCamera(at: loc.coordinate)
+                } else if self.isCameraFollowingUser {
                     self.applyTrailZoomCamera(at: loc.coordinate)
                 }
                 self.audioManager.currentCyclingSpeedMph = self.locationManager.currentSpeedMph
@@ -153,6 +158,17 @@ public final class BikeSyncViewModel: ObservableObject {
                     self.navManager.recordBreadcrumb(loc)
                 }
                 self.navManager.updateLiveNavigationProgress(userLocation: loc)
+                self.recalculatePartnerDisplay()
+            }
+            .store(in: &cancellables)
+        
+        locationManager.$currentHeadingDegrees
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                if self.settings.followHeadingMode && self.isCameraFollowingUser {
+                    self.applyTrailZoomCamera()
+                }
                 self.recalculatePartnerDisplay()
             }
             .store(in: &cancellables)
@@ -345,7 +361,7 @@ public final class BikeSyncViewModel: ObservableObject {
     public func applyTrailZoomCamera(at coord: CLLocationCoordinate2D? = nil) {
         let targetCoord = coord ?? locationManager.effectiveCoordinate
         let heading = settings.followHeadingMode ? locationManager.currentHeadingDegrees : 0.0
-        let pitch = settings.followHeadingMode ? 32.0 : 0.0
+        let pitch = settings.followHeadingMode ? 28.0 : 0.0
         mapPosition = .camera(
             MapCamera(
                 centerCoordinate: targetCoord,
@@ -357,22 +373,21 @@ public final class BikeSyncViewModel: ObservableObject {
     }
     
     public func zoomInMap() {
-        currentCameraDistanceMeters = max(90.0, currentCameraDistanceMeters * 0.55)
+        isCameraFollowingUser = true
+        currentCameraDistanceMeters = max(90.0, currentCameraDistanceMeters * 0.58)
         applyTrailZoomCamera()
     }
     
     public func zoomOutMap() {
-        currentCameraDistanceMeters = min(28000.0, currentCameraDistanceMeters * 1.8)
+        isCameraFollowingUser = true
+        currentCameraDistanceMeters = min(28000.0, currentCameraDistanceMeters * 1.75)
         applyTrailZoomCamera()
     }
     
     public func recenterOnUser() {
+        isCameraFollowingUser = true
         currentCameraDistanceMeters = 380.0
-        if settings.followHeadingMode {
-            mapPosition = .userLocation(followsHeading: true, fallback: .automatic)
-        } else {
-            applyTrailZoomCamera()
-        }
+        applyTrailZoomCamera()
     }
     
     public func frameBothRidersOnMap() {
@@ -382,6 +397,7 @@ public final class BikeSyncViewModel: ObservableObject {
             showToast("Waiting for GPS Lock")
             return
         }
+        isCameraFollowingUser = false
         let centerLat = (myCoord.latitude + partnerCoord.latitude) / 2.0
         let centerLon = (myCoord.longitude + partnerCoord.longitude) / 2.0
         let spanLat = max(0.0018, abs(myCoord.latitude - partnerCoord.latitude) * 2.2)
@@ -397,13 +413,9 @@ public final class BikeSyncViewModel: ObservableObject {
     
     public func toggleHeadingFollowMode() {
         settings.followHeadingMode.toggle()
-        if settings.followHeadingMode {
-            mapPosition = .userLocation(followsHeading: true, fallback: .automatic)
-            showToast("Heading-Up Active (Rotates With Phone Direction)")
-        } else {
-            applyTrailZoomCamera()
-            showToast("North-Up Active (Locked to North)")
-        }
+        isCameraFollowingUser = true
+        applyTrailZoomCamera()
+        showToast(settings.followHeadingMode ? "Heading-Up Active (Rotates With Phone Direction)" : "North-Up Active (Locked to North)")
     }
     
     public func cycleMapStyle() {
@@ -554,6 +566,10 @@ extension BikeSyncViewModel: MultipeerRadioDelegate {
         } else if state == .notConnected {
             locationManager.setBLEProximityRangingActive(false)
             locationManager.resetDGPSCalibration()
+            // Automatically shut down Live Call open mic when unpaired so the iOS orange mic dot turns off
+            if audioManager.isOpenMicEnabled {
+                audioManager.toggleOpenMic()
+            }
             recalculatePartnerDisplay()
             if let name = peerName {
                 showToast("\(name) Disconnected")
