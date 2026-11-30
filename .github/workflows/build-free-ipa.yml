@@ -1,4 +1,4 @@
-name: Build Free Test IPA (No Paid Apple Account)
+name: Build Free Test IPA & Run iOS Simulator Verification
 
 on:
   push:
@@ -23,7 +23,7 @@ jobs:
       - name: Generate Xcode Project
         run: xcodegen generate
 
-      - name: Build App (Unsigned Release)
+      - name: Build Physical Device App (Unsigned Release)
         run: |
           xcodebuild \
             -project BikeSync.xcodeproj \
@@ -35,15 +35,81 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
+      - name: Build & Emulate on iOS Simulator (End-to-End Automated Verification + Screenshots)
+        run: |
+          set -e
+          xcodebuild \
+            -project BikeSync.xcodeproj \
+            -scheme BikeSync \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -derivedDataPath build-sim \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+          SIM_UDID=$(xcrun simctl list devices available | grep -E "iPhone (16|17)" | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
+          if [ -z "$SIM_UDID" ]; then
+            SIM_UDID=$(xcrun simctl list devices available | grep "iPhone" | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
+          fi
+          echo "Booting iOS Simulator UDID: $SIM_UDID"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+
+          SIM_APP="build-sim/Build/Products/Debug-iphonesimulator/BikeSync.app"
+          xcrun simctl install "$SIM_UDID" "$SIM_APP"
+          xcrun simctl privacy "$SIM_UDID" grant all com.bikesync.app || true
+          xcrun simctl location "$SIM_UDID" set 39.7392,-104.9903 || true
+
+          mkdir -p sim-verification
+          REPORT_PATH="/tmp/bikesync_autotest_report.txt"
+          rm -f "$REPORT_PATH"
+
+          echo "Launching BikeSync in iOS Simulator with --autotest..."
+          SIMCTL_CHILD_BIKESYNC_AUTOTEST_OUTPUT="$REPORT_PATH" xcrun simctl launch "$SIM_UDID" com.bikesync.app --autotest
+
+          for i in $(seq 1 25); do
+            if [ -f "$REPORT_PATH" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          if [ ! -f "$REPORT_PATH" ]; then
+            echo "ERROR: Automated Simulator Self-Test did not produce report!"
+            exit 1
+          fi
+
+          cat "$REPORT_PATH"
+          cp "$REPORT_PATH" sim-verification/autotest-report.txt
+
+          if grep -q "FAIL" "$REPORT_PATH"; then
+            echo "ERROR: One or more functional verification checks failed in the iOS Simulator!"
+            exit 1
+          fi
+
+          # Capture live iPhone Simulator UI screenshots across all 4 core screens
+          for SCREEN in dashboard pairing-alert search settings; do
+            xcrun simctl terminate "$SIM_UDID" com.bikesync.app || true
+            sleep 1
+            xcrun simctl launch "$SIM_UDID" com.bikesync.app "--autotest-screen=$SCREEN"
+            sleep 3
+            xcrun simctl io "$SIM_UDID" screenshot "sim-verification/sim-$SCREEN.png"
+          done
+
+          xcrun simctl shutdown "$SIM_UDID" || true
+
       - name: Package into IPA
         run: |
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/BikeSync.app Payload/
           zip -r BikeSync-FreeTest.ipa Payload
 
-      - name: Upload IPA Artifact
+      - name: Upload IPA & Simulator Verification Artifact
         uses: actions/upload-artifact@v4
         with:
           name: BikeSync-FreeTest-IPA
-          path: BikeSync-FreeTest.ipa
+          path: |
+            BikeSync-FreeTest.ipa
+            sim-verification/
           retention-days: 7

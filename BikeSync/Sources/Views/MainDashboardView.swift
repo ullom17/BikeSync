@@ -266,6 +266,9 @@ public struct MainDashboardView: View {
         } message: { invite in
             Text("\(invite.riderName) wants to connect with you for live voice intercom and partner radar.")
         }
+        .onAppear {
+            AutomatedSelfTestHarness.shared.runIfRequested(on: vm)
+        }
     }
     
     // MARK: - Top Cockpit Stack
