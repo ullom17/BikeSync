@@ -36,12 +36,13 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     @Published public var isPushToTalkPressed: Bool = false
     @Published public var isLatchedHandsFreePTT: Bool = false
     @Published public var isMuted: Bool = false
+    @Published public var isRunningSettingsMicTest: Bool = false
     @Published public var isHeadsetConnected: Bool = false
     @Published public var audioRouteDescription: String = "Speaker"
     @Published public var currentInputLevel: Float = 0.0
     @Published public var audioBands: [Float] = Array(repeating: 0.14, count: 12)
-    /// When enabled (or automatically when holding PTT in Solo Mode), plays back your recorded phrase 0.30s after you release PTT
-    @Published public var isLoopbackTestEnabled: Bool = true
+    /// Off by default on main screen; headset/mic testing is now triggered explicitly from Settings
+    @Published public var isLoopbackTestEnabled: Bool = false
     @Published public var micPermissionGranted: Bool = false
     @Published public var isVoiceGateOpen: Bool = false
     @Published public var isPlayingBackAudio: Bool = false
@@ -161,8 +162,12 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         commandCenter.nextTrackCommand.addTarget(handler: handler)
     }
     
-    /// Toggles 1-Tap Hands-Free Latched PTT (triggered by tapping the screen in 1-Tap mode or pressing AirPods/Headset button)
+    /// Toggles 1-Tap Hands-Free Latched PTT (or toggles Mute if currently in Live Bike Call mode)
     public func toggleHandsFreeLatchedPTT() {
+        if isOpenMicEnabled {
+            toggleCallMute()
+            return
+        }
         if isPushToTalkPressed {
             isLatchedHandsFreePTT = false
             isLatchedPTTFlag = false
@@ -175,6 +180,49 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             latchLastSpeechTimestamp = now
             latchHasDetectedSpeech = false
             beginPushToTalk()
+        }
+    }
+    
+    /// Sets or switches between Push-to-Talk Mode and Live Bike Call Mode
+    public func setIntercomOperatingMode(_ mode: IntercomOperatingMode) {
+        AppSettingsManager.shared.intercomMode = mode
+        switch mode {
+        case .pushToTalk:
+            if isOpenMicEnabled {
+                toggleOpenMic()
+            }
+        case .liveBikeCall:
+            isMuted = false
+            if !isOpenMicEnabled {
+                toggleOpenMic()
+            }
+        }
+    }
+    
+    /// 1-Tap Mute / Unmute during Live Bike Call mode (shuts off microphone hardware while muted)
+    public func toggleCallMute() {
+        hapticRigid.impactOccurred()
+        isMuted.toggle()
+        let muted = isMuted
+        if muted {
+            isCapturingFlag = false
+            isVoiceGateOpen = false
+            resetVisualizer()
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.stopMicCaptureOnQueue()
+                self.playChirpOnAudioQueue(rising: false)
+                self.audioQueue.asyncAfter(deadline: .now() + 0.25) {
+                    self.restoreBackgroundMusicIfIdleOnQueue()
+                }
+            }
+        } else if isOpenMicEnabled {
+            isCapturingFlag = true
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.startMicCaptureOnQueue()
+                self.playChirpOnAudioQueue(rising: true)
+            }
         }
     }
     
@@ -404,11 +452,14 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.recordedNetworkChunks.removeAll(keepingCapacity: true)
             self.recordedPTTFloats.removeAll(keepingCapacity: true)
             
-            let shouldAutoPlayTest = (!self.isCurrentlyPairedWithRealPartner || self.isLoopbackTestEnabled) && !capturedFloats.isEmpty
+            // Only play back local echo if the user explicitly started the Settings Headset Test or toggled Loopback Test in Settings
+            let shouldPlayEcho = (self.isLoopbackTestEnabled || self.isRunningSettingsMicTest) && !capturedFloats.isEmpty
             
-            if shouldAutoPlayTest {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
-                    self?.playContiguousFloatSamples(capturedFloats) {}
+            if shouldPlayEcho {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.playContiguousFloatSamples(capturedFloats) {
+                        self?.isRunningSettingsMicTest = false
+                    }
                 }
             } else {
                 self.audioQueue.asyncAfter(deadline: .now() + 0.25) {
@@ -421,6 +472,17 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                     self.delegate?.audioIntercomDidFinishPTTTransmission(self, recordedChunks: capturedChunks)
                 }
             }
+        }
+    }
+    
+    /// Dedicated 3-Second Microphone & Headset Voice Check inside Settings & Garage
+    public func runThreeSecondHeadsetMicTest() {
+        guard !isRunningSettingsMicTest && !isPushToTalkPressed else { return }
+        isRunningSettingsMicTest = true
+        beginPushToTalk()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+            guard let self = self, self.isRunningSettingsMicTest else { return }
+            self.endPushToTalk()
         }
     }
     
@@ -476,8 +538,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         if isPTTFlag {
             shouldPassGate = true
-            // Auto-silence cutoff when using 1-Tap Latch or Headset Button PTT:
-            // Stops automatically after 2.2s of silence once you finish speaking (or after 4.5s if you never spoke)
+            // Fast 0.65s auto-silence cutoff when using 1-Tap Latch or Headset Button PTT:
             if isLatchedPTTFlag {
                 if normalizedLevel >= max(0.08, gateThreshold) {
                     latchHasDetectedSpeech = true
@@ -485,7 +546,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                 } else {
                     let silenceDuration = now - latchLastSpeechTimestamp
                     let totalElapsed = now - latchStartTimestamp
-                    if (latchHasDetectedSpeech && silenceDuration >= 2.2) || (!latchHasDetectedSpeech && totalElapsed >= 4.5) {
+                    if (latchHasDetectedSpeech && silenceDuration >= 0.65) || (!latchHasDetectedSpeech && totalElapsed >= 3.0) {
                         isLatchedPTTFlag = false
                         DispatchQueue.main.async { [weak self] in
                             self?.endPushToTalk()
@@ -494,11 +555,12 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                     }
                 }
             }
-        } else if isOpenMicFlag {
+        } else if isOpenMicFlag && !isMuted {
+            // Fast-Attack (immediate), Fast-Release (0.38s tail) Smart Wind Squelch for Live Bike Call mode
             if normalizedLevel >= gateThreshold {
                 lastVoiceAboveGateTimestamp = now
                 shouldPassGate = true
-            } else if (now - lastVoiceAboveGateTimestamp) < 0.45 {
+            } else if (now - lastVoiceAboveGateTimestamp) < 0.38 {
                 shouldPassGate = true
             }
         }

@@ -18,6 +18,7 @@ public struct DiscoveredRider: Identifiable, Equatable {
 public struct PendingInvitation: Identifiable {
     public let id = UUID()
     public let peerID: MCPeerID
+    public let riderName: String
     public let handler: (Bool, MCSession?) -> Void
 }
 
@@ -60,7 +61,8 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
     @Published public private(set) var lastKnownPartnerCoordinate: CLLocationCoordinate2D?
     @Published public private(set) var lastKnownPartnerDistanceFeet: Double?
     @Published public var pendingInvitation: PendingInvitation?
-    @Published public var autoAcceptInvitations: Bool = true
+    /// Defaults to false so one side initiates and the other side explicitly confirms ("Accept & Pair" / "Decline")
+    @Published public var autoAcceptInvitations: Bool = false
     @Published public private(set) var isVirtualPartnerActive: Bool = false
     
     public weak var delegate: MultipeerRadioDelegate?
@@ -265,10 +267,10 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.connectionState = .connecting
             self.connectedPartnerName = rider.riderName
-            self.pairingStatusMessage = "Step 1/3: Sent invite to \(rider.riderName)..."
+            self.pairingStatusMessage = "Waiting for \(rider.riderName) to tap 'Accept & Pair'..."
         }
         registerSavedPartner(displayName: rider.riderName)
-        browser.invitePeer(rider.peerID, to: session, withContext: nil, timeout: 15)
+        browser.invitePeer(rider.peerID, to: session, withContext: nil, timeout: 25)
     }
     
     public func respondToInvitation(accept: Bool) {
@@ -567,15 +569,19 @@ extension MultipeerRadioManager: MCNearbyServiceAdvertiserDelegate {
             let cleanName = self.peerDisplayNamesByPeerID[peerID] ?? self.cleanDisplayName(peerID.displayName)
             self.peerDisplayNamesByPeerID[peerID] = cleanName
             
-            if self.autoAcceptInvitations || self.isTrustedAutoReconnectPartner(cleanName) {
+            // Only auto-accept if the user explicitly enabled autoAcceptInvitations OR if we were already paired with this partner in this active ride session and are recovering from a brief signal drop
+            let isMidRideReconnect = self.hasConnectedOnceThisSession && self.isTrustedAutoReconnectPartner(cleanName)
+            
+            if self.autoAcceptInvitations || isMidRideReconnect {
                 if self.isVirtualPartnerActive { self.stopVirtualPartner() }
                 self.connectionState = .connecting
                 self.connectedPartnerName = cleanName
-                self.pairingStatusMessage = "Step 1/3: Received invite from \(cleanName) — accepting..."
+                self.pairingStatusMessage = "Reconnecting with \(cleanName)..."
                 self.registerSavedPartner(displayName: cleanName)
                 invitationHandler(true, self.session)
             } else {
-                self.pendingInvitation = PendingInvitation(peerID: peerID, handler: invitationHandler)
+                self.pairingStatusMessage = "Incoming request from \(cleanName) — confirm to pair"
+                self.pendingInvitation = PendingInvitation(peerID: peerID, riderName: cleanName, handler: invitationHandler)
             }
         }
     }

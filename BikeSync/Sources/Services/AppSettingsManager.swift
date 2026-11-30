@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 
 public enum MapDisplayStyle: String, Codable, CaseIterable, Identifiable {
-    case standard = "Standard Street"
+    case standard = "Standard Street & Trails"
     case hybrid = "Satellite + Trails"
     case satellite = "Pure Satellite"
     
@@ -17,6 +17,21 @@ public enum MapDisplayStyle: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// Primary Intercom Operating Mode: Classic Walkie-Talkie (PTT) vs Continuous Phone-Call Style (Smart Bike Call)
+public enum IntercomOperatingMode: String, Codable, CaseIterable, Identifiable {
+    case pushToTalk = "Push-to-Talk (Walkie-Talkie)"
+    case liveBikeCall = "Live Bike Call (Phone-Call Mode)"
+    
+    public var id: String { rawValue }
+    
+    public var shortLabel: String {
+        switch self {
+        case .pushToTalk: return "PTT Mode"
+        case .liveBikeCall: return "Live Call"
+        }
+    }
+}
+
 /// How BikeSync handles Spotify, Apple Music, Podcasts, or Audiobooks when a voice message arrives
 public enum BackgroundAudioMixMode: String, Codable, CaseIterable, Identifiable {
     case duckMusic = "Lower Music Volume (Duck)"
@@ -26,15 +41,15 @@ public enum BackgroundAudioMixMode: String, Codable, CaseIterable, Identifiable 
     public var id: String { rawValue }
 }
 
-/// How the main PTT button on screen (and headset button) triggers transmission
+/// How the main PTT button on screen triggers transmission when in Push-to-Talk mode
 public enum PTTTriggerStyle: String, Codable, CaseIterable, Identifiable {
     case holdToTalk = "Hold to Talk"
-    case tapToLatch = "1-Tap Talk (Auto-Stop on Silence)"
+    case tapToLatch = "1-Tap Talk (0.6s Fast Auto-Stop)"
     
     public var id: String { rawValue }
 }
 
-/// Central persistent settings manager for screen wake, audio squelch, music mixing, hands-free PTT, weather, grade, and alerts
+/// Central persistent settings manager
 public final class AppSettingsManager: ObservableObject {
     public static let shared = AppSettingsManager()
     
@@ -71,7 +86,14 @@ public final class AppSettingsManager: ObservableObject {
         }
     }
     
-    /// Wind-noise gate threshold (0.02 = very sensitive, 0.45 = blocks heavy wind noise in Open Mic mode)
+    /// Primary Intercom Mode: Push-to-Talk vs Live Bike Call
+    @Published public var intercomMode: IntercomOperatingMode {
+        didSet {
+            defaults.set(intercomMode.rawValue, forKey: "bikesync.intercomMode")
+        }
+    }
+    
+    /// Wind-noise gate threshold (0.02 = very sensitive, 0.45 = blocks heavy wind noise in Live Call mode)
     @Published public var openMicWindGateThreshold: Float {
         didSet {
             defaults.set(openMicWindGateThreshold, forKey: "bikesync.openMicWindGateThreshold")
@@ -92,14 +114,14 @@ public final class AppSettingsManager: ObservableObject {
         }
     }
     
-    /// PTT Trigger Style (Hold to Talk vs 1-Tap Latch with Auto-Silence Cutoff)
+    /// PTT Trigger Style (Hold to Talk vs 1-Tap Latch with Fast 0.6s Cutoff)
     @Published public var pttTriggerStyle: PTTTriggerStyle {
         didSet {
             defaults.set(pttTriggerStyle.rawValue, forKey: "bikesync.pttTriggerStyle")
         }
     }
     
-    /// Allows tapping the physical Play/Pause stem on AirPods / Shokz / Bluetooth handlebar remote to toggle PTT hands-free
+    /// Allows tapping the physical Play/Pause stem on AirPods / Shokz / Bluetooth handlebar remote to toggle PTT or Mute hands-free
     @Published public var headsetButtonPTTEnabled: Bool {
         didSet {
             defaults.set(headsetButtonPTTEnabled, forKey: "bikesync.headsetButtonPTTEnabled")
@@ -120,9 +142,40 @@ public final class AppSettingsManager: ObservableObject {
         }
     }
     
+    // MARK: - Granular Ride with GPS Style Navigation Audio Prompt Settings
     @Published public var voicePromptsEnabled: Bool {
         didSet {
             defaults.set(voicePromptsEnabled, forKey: "bikesync.voicePromptsEnabled")
+        }
+    }
+    
+    @Published public var navAdvanceTurnPromptEnabled: Bool {
+        didSet {
+            defaults.set(navAdvanceTurnPromptEnabled, forKey: "bikesync.navAdvanceTurnPromptEnabled")
+        }
+    }
+    
+    @Published public var navFinalTurnPromptEnabled: Bool {
+        didSet {
+            defaults.set(navFinalTurnPromptEnabled, forKey: "bikesync.navFinalTurnPromptEnabled")
+        }
+    }
+    
+    @Published public var navOffCourseAlertEnabled: Bool {
+        didSet {
+            defaults.set(navOffCourseAlertEnabled, forKey: "bikesync.navOffCourseAlertEnabled")
+        }
+    }
+    
+    @Published public var navAutoRerouteEnabled: Bool {
+        didSet {
+            defaults.set(navAutoRerouteEnabled, forKey: "bikesync.navAutoRerouteEnabled")
+        }
+    }
+    
+    @Published public var navArrivalPromptEnabled: Bool {
+        didSet {
+            defaults.set(navArrivalPromptEnabled, forKey: "bikesync.navArrivalPromptEnabled")
         }
     }
     
@@ -192,6 +245,14 @@ public final class AppSettingsManager: ObservableObject {
         self.followHeadingMode = defaults.object(forKey: "bikesync.followHeadingMode") as? Bool ?? false
         self.partnerDistanceAlertFeet = defaults.object(forKey: "bikesync.partnerDistanceAlertFeet") as? Double ?? 250.0
         self.partnerBatteryAlertEnabled = defaults.object(forKey: "bikesync.partnerBatteryAlertEnabled") as? Bool ?? true
+        
+        if let rawIntercom = defaults.string(forKey: "bikesync.intercomMode"),
+           let mode = IntercomOperatingMode(rawValue: rawIntercom) {
+            self.intercomMode = mode
+        } else {
+            self.intercomMode = .pushToTalk
+        }
+        
         self.openMicWindGateThreshold = defaults.object(forKey: "bikesync.openMicWindGateThreshold") as? Float ?? 0.10
         self.incomingVoiceVolumeBoost = defaults.object(forKey: "bikesync.incomingVoiceVolumeBoost") as? Float ?? 1.25
         
@@ -214,6 +275,12 @@ public final class AppSettingsManager: ObservableObject {
         self.speedAdaptiveMaxBoost = defaults.object(forKey: "bikesync.speedAdaptiveMaxBoost") as? Float ?? 0.40
         
         self.voicePromptsEnabled = defaults.object(forKey: "bikesync.voicePromptsEnabled") as? Bool ?? true
+        self.navAdvanceTurnPromptEnabled = defaults.object(forKey: "bikesync.navAdvanceTurnPromptEnabled") as? Bool ?? true
+        self.navFinalTurnPromptEnabled = defaults.object(forKey: "bikesync.navFinalTurnPromptEnabled") as? Bool ?? true
+        self.navOffCourseAlertEnabled = defaults.object(forKey: "bikesync.navOffCourseAlertEnabled") as? Bool ?? true
+        self.navAutoRerouteEnabled = defaults.object(forKey: "bikesync.navAutoRerouteEnabled") as? Bool ?? true
+        self.navArrivalPromptEnabled = defaults.object(forKey: "bikesync.navArrivalPromptEnabled") as? Bool ?? true
+        
         self.walkieChirpEnabled = defaults.object(forKey: "bikesync.walkieChirpEnabled") as? Bool ?? true
         self.autoPauseEnabled = defaults.object(forKey: "bikesync.autoPauseEnabled") as? Bool ?? true
         self.riderWeightLbs = defaults.object(forKey: "bikesync.riderWeightLbs") as? Double ?? 175.0

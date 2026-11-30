@@ -86,8 +86,15 @@ public struct MainDashboardView: View {
                     
                     // Home Base Annotation
                     if let home = vm.navManager.homeBase {
-                        Annotation("Home Base", coordinate: home.coordinate) {
+                        Annotation("Home", coordinate: home.coordinate) {
                             HomeBaseMapMarker()
+                        }
+                    }
+                    
+                    // Work Base Annotation
+                    if let work = vm.navManager.workBase {
+                        Annotation("Work", coordinate: work.coordinate) {
+                            WorkBaseMapMarker()
                         }
                     }
                     
@@ -236,6 +243,23 @@ public struct MainDashboardView: View {
             )
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
+        }
+        .alert(
+            "Incoming Pairing Request",
+            isPresented: Binding(
+                get: { vm.radioManager.pendingInvitation != nil },
+                set: { if !$0 { vm.radioManager.respondToInvitation(accept: false) } }
+            ),
+            presenting: vm.radioManager.pendingInvitation
+        ) { _ in
+            Button("Accept & Pair") {
+                vm.radioManager.respondToInvitation(accept: true)
+            }
+            Button("Decline", role: .cancel) {
+                vm.radioManager.respondToInvitation(accept: false)
+            }
+        } message: { invite in
+            Text("\(invite.riderName) wants to connect with you for live voice intercom and partner radar.")
         }
     }
     
@@ -608,62 +632,39 @@ public struct MainDashboardView: View {
         .frame(maxWidth: .infinity)
     }
     
-    // MARK: - Right-Side Floating Map Action Dock
+    // MARK: - Right-Side Floating Map Action Dock (Ride with GPS Style Zoom + Heading/North Toggle)
     private var rightActionDock: some View {
-        VStack(spacing: 8) {
-            // 1. Settings & Maintenance Garage
-            floatingDockButton(icon: "gearshape.fill", label: "Settings", tint: CockpitTheme.neonCyan) {
-                vm.isSettingsSheetPresented = true
+        VStack(spacing: 6) {
+            // 1. Zoom In (+)
+            floatingDockButton(icon: "plus.magnifyingglass", label: "Zoom In", tint: CockpitTheme.neonCyan) {
+                vm.zoomInMap()
             }
             
-            // 2. Partner Management
+            // 2. Zoom Out (-)
+            floatingDockButton(icon: "minus.magnifyingglass", label: "Zoom Out", tint: CockpitTheme.neonCyan) {
+                vm.zoomOutMap()
+            }
+            
+            // 3. North-Up vs Phone-Heading Toggle
             floatingDockButton(
-                icon: "person.2.fill",
-                label: "Partners",
-                tint: vm.radioManager.isPaired ? CockpitTheme.neonGreen : .white
+                icon: vm.settings.followHeadingMode ? "location.north.line.fill" : "safari.fill",
+                label: vm.settings.followHeadingMode ? "Heading" : "North",
+                tint: CockpitTheme.neonCyan,
+                isActive: vm.settings.followHeadingMode
             ) {
-                vm.isPairingSheetPresented = true
+                vm.toggleHeadingFollowMode()
             }
             
-            // 3. Home Base (Tap to Route or Set; Long-press to Change Home Address)
-            Button(action: {
-                if vm.navManager.homeBase != nil {
-                    vm.navigateHome()
-                } else {
-                    vm.isSettingsSheetPresented = true
-                }
-            }) {
-                VStack(spacing: 2) {
-                    Image(systemName: vm.navManager.homeBase != nil ? "house.fill" : "house.badge.plus")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(CockpitTheme.neonAmber)
-                    Text("Home")
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.75))
-                }
-                .frame(width: 42, height: 42)
-            }
-            .contextMenu {
-                Button {
-                    vm.isSettingsSheetPresented = true
-                } label: {
-                    Label("Edit Home Street Address...", systemImage: "pencil")
-                }
-                Button {
-                    vm.setHomeBaseAsCurrentLocation()
-                } label: {
-                    Label("Use Current GPS as Home Base", systemImage: "location.fill")
-                }
-                if vm.navManager.homeBase != nil {
-                    Button {
-                        vm.navigateHome()
-                    } label: {
-                        Label("Route to Home Base Now", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
-                    }
-                }
+            // 4. Recenter at Trail Zoom
+            floatingDockButton(
+                icon: "location.fill",
+                label: "Center",
+                tint: CockpitTheme.neonGreen
+            ) {
+                vm.recenterOnUser()
             }
             
-            // 4. Interactive Pin Drop
+            // 5. Interactive Pin Drop
             floatingDockButton(
                 icon: vm.isDropPinModeActive ? "mappin.slash" : "mappin.and.ellipse",
                 label: "Pin",
@@ -675,23 +676,13 @@ public struct MainDashboardView: View {
                 }
             }
             
-            // 5. Map Style Layer (Standard / Satellite Hybrid / Satellite)
+            // 6. Partner Management
             floatingDockButton(
-                icon: vm.settings.mapStyle.icon,
-                label: "Map",
-                tint: vm.settings.mapStyle == .standard ? .white : CockpitTheme.neonAmber
+                icon: "person.2.fill",
+                label: "Partners",
+                tint: vm.radioManager.isPaired ? CockpitTheme.neonGreen : .white
             ) {
-                vm.cycleMapStyle()
-            }
-            
-            // 6. 3D Heading Follow vs North-Up
-            floatingDockButton(
-                icon: vm.settings.followHeadingMode ? "location.north.line.fill" : "location.fill",
-                label: vm.settings.followHeadingMode ? "3D Track" : "Center",
-                tint: CockpitTheme.neonCyan,
-                isActive: vm.settings.followHeadingMode
-            ) {
-                vm.toggleHeadingFollowMode()
+                vm.isPairingSheetPresented = true
             }
             
             // 7. Quick Partner Alert Bell Menu
@@ -712,7 +703,7 @@ public struct MainDashboardView: View {
                         .font(.system(size: 8, weight: .bold, design: .rounded))
                         .foregroundColor(.white.opacity(0.75))
                 }
-                .frame(width: 42, height: 42)
+                .frame(width: 42, height: 40)
             }
         }
         .padding(5)
@@ -741,17 +732,17 @@ public struct MainDashboardView: View {
     // MARK: - Bottom Control Deck
     private var bottomControlDeck: some View {
         VStack(spacing: 8) {
-            // Quick Search, Saved Places & Home Base Pill Bar
-            HStack(spacing: 8) {
+            // Quick Search, Home & Work Pill Bar (Google Maps / Ride with GPS Style)
+            HStack(spacing: 6) {
                 Button(action: {
                     vm.isSearchSheetPresented = true
                 }) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(CockpitTheme.neonCyan)
                         
-                        Text(vm.navManager.currentDestination?.name ?? "Where to? Search address, trail, or saved...")
+                        Text(vm.navManager.currentDestination?.name ?? "Where to? Search trail or address...")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(vm.navManager.currentDestination != nil ? .white : .white.opacity(0.7))
                             .lineLimit(1)
@@ -762,37 +753,53 @@ public struct MainDashboardView: View {
                 }
                 .buttonStyle(.plain)
                 
-                if vm.navManager.homeBase != nil {
-                    Button(action: {
-                        vm.navigateHome()
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "house.fill")
-                            Text("Home")
-                        }
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(CockpitTheme.neonAmber))
+                // Quick "Home" Button
+                Button(action: {
+                    vm.navigateHome()
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: vm.navManager.homeBase != nil ? "house.fill" : "house.badge.plus")
+                        Text("Home")
                     }
-                    .buttonStyle(.plain)
-                } else {
-                    Button(action: {
-                        vm.isSettingsSheetPresented = true
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "house.badge.plus")
-                            Text("Set Home")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(vm.navManager.homeBase != nil ? .black : CockpitTheme.neonAmber)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        Group {
+                            if vm.navManager.homeBase != nil {
+                                Capsule().fill(CockpitTheme.neonAmber)
+                            } else {
+                                Capsule().stroke(CockpitTheme.neonAmber.opacity(0.6), lineWidth: 1)
+                            }
                         }
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(CockpitTheme.neonAmber)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Capsule().stroke(CockpitTheme.neonAmber.opacity(0.6), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
+                    )
                 }
+                .buttonStyle(.plain)
+                
+                // Quick "Work" Button (Google Maps Style)
+                Button(action: {
+                    vm.navigateWork()
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "briefcase.fill")
+                        Text("Work")
+                    }
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(vm.navManager.workBase != nil ? .black : CockpitTheme.neonCyan)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        Group {
+                            if vm.navManager.workBase != nil {
+                                Capsule().fill(CockpitTheme.neonCyan)
+                            } else {
+                                Capsule().stroke(CockpitTheme.neonCyan.opacity(0.6), lineWidth: 1)
+                            }
+                        }
+                    )
+                }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -1354,40 +1361,42 @@ private struct IsolatedBottomIntercomDeck: View {
                     .background(Capsule().fill(Color.white.opacity(0.1)))
                 }
                 
-                // 1-Tap Mic Echo Test Toggle Right on the Main Deck
-                Button(action: {
-                    audioManager.isLoopbackTestEnabled.toggle()
-                    audioManager.runQuickSpeakerAndHeadsetTest()
-                }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: audioManager.isLoopbackTestEnabled ? "ear.badge.checkmark" : "ear")
-                        Text("Echo")
+                // Mute / Unmute Button (Visible when in Live Call mode)
+                if audioManager.isOpenMicEnabled {
+                    Button(action: {
+                        audioManager.toggleCallMute()
+                    }) {
+                        HStack(spacing: 3) {
+                            Image(systemName: audioManager.isMuted ? "mic.slash.fill" : "mic.fill")
+                            Text(audioManager.isMuted ? "Muted" : "Mute")
+                        }
+                        .font(.system(size: 11, weight: .heavy, design: .rounded))
+                        .foregroundColor(audioManager.isMuted ? .white : .black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule()
+                                .fill(audioManager.isMuted ? CockpitTheme.neonCoral : CockpitTheme.neonAmber)
+                        )
                     }
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundColor(audioManager.isLoopbackTestEnabled ? .black : .white.opacity(0.85))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 8)
-                    .background(
-                        Capsule()
-                            .fill(audioManager.isLoopbackTestEnabled ? CockpitTheme.neonCyan : Color.white.opacity(0.1))
-                    )
                 }
                 
-                // Hands-Free Open Mic Toggle
+                // Mode Switcher: PTT Mode vs Live Bike Call Mode
                 Button(action: {
-                    audioManager.toggleOpenMic()
+                    let nextMode: IntercomOperatingMode = audioManager.isOpenMicEnabled ? .pushToTalk : .liveBikeCall
+                    audioManager.setIntercomOperatingMode(nextMode)
                 }) {
                     HStack(spacing: 4) {
-                        Image(systemName: audioManager.isOpenMicEnabled ? "mic.fill" : "mic.slash.fill")
-                        Text(audioManager.isOpenMicEnabled ? "Open Mic" : "VOX")
+                        Image(systemName: audioManager.isOpenMicEnabled ? "phone.wave.2.fill" : "walkietalkie.fill")
+                        Text(audioManager.isOpenMicEnabled ? "Live Call" : "PTT Mode")
                     }
                     .font(.system(size: 11, weight: .heavy, design: .rounded))
                     .foregroundColor(audioManager.isOpenMicEnabled ? .black : .white)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                     .background(
                         Capsule()
-                            .fill(audioManager.isOpenMicEnabled ? CockpitTheme.neonGreen : Color.white.opacity(0.12))
+                            .fill(audioManager.isOpenMicEnabled ? CockpitTheme.neonGreen : Color.white.opacity(0.14))
                     )
                 }
             }
@@ -1397,7 +1406,7 @@ private struct IsolatedBottomIntercomDeck: View {
     }
     
     private var tacticalPushToTalkBar: some View {
-        let isTransmitting = audioManager.isPushToTalkPressed || audioManager.isOpenMicEnabled
+        let isTransmitting = audioManager.isPushToTalkPressed || (audioManager.isOpenMicEnabled && !audioManager.isMuted)
         let isPlayingTestOrIncoming = audioManager.isPlayingBackAudio || audioManager.isReceivingPartnerVoice
         
         let barColor: Color = {
@@ -1406,13 +1415,13 @@ private struct IsolatedBottomIntercomDeck: View {
             } else if isPlayingTestOrIncoming {
                 return CockpitTheme.neonGreen
             } else if audioManager.isOpenMicEnabled {
-                return CockpitTheme.neonGreen.opacity(0.85)
+                return audioManager.isMuted ? CockpitTheme.neonCoral.opacity(0.65) : CockpitTheme.neonGreen.opacity(0.85)
             } else {
                 return CockpitTheme.neonCyan.opacity(0.22)
             }
         }()
         
-        let useDarkText = (isPlayingTestOrIncoming || audioManager.isOpenMicEnabled) && !audioManager.isPushToTalkPressed
+        let useDarkText = (isPlayingTestOrIncoming || (audioManager.isOpenMicEnabled && !audioManager.isMuted)) && !audioManager.isPushToTalkPressed
         
         return ZStack {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -1450,7 +1459,7 @@ private struct IsolatedBottomIntercomDeck: View {
                 
                 Spacer()
                 
-                Image(systemName: isPlayingTestOrIncoming ? "speaker.wave.3.fill" : (isTransmitting ? "waveform.circle.fill" : "mic.circle.fill"))
+                Image(systemName: isPlayingTestOrIncoming ? "speaker.wave.3.fill" : (audioManager.isOpenMicEnabled ? (audioManager.isMuted ? "mic.slash.circle.fill" : "phone.circle.fill") : "mic.circle.fill"))
                     .font(.system(size: 25, weight: .bold))
                     .foregroundColor(useDarkText ? .black : .white)
             }
@@ -1461,14 +1470,16 @@ private struct IsolatedBottomIntercomDeck: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
-                    if settings.pttTriggerStyle == .holdToTalk {
+                    if !audioManager.isOpenMicEnabled && settings.pttTriggerStyle == .holdToTalk {
                         if !audioManager.isPushToTalkPressed {
                             audioManager.beginPushToTalk()
                         }
                     }
                 }
                 .onEnded { _ in
-                    if settings.pttTriggerStyle == .tapToLatch {
+                    if audioManager.isOpenMicEnabled {
+                        audioManager.toggleCallMute()
+                    } else if settings.pttTriggerStyle == .tapToLatch {
                         audioManager.toggleHandsFreeLatchedPTT()
                     } else {
                         audioManager.endPushToTalk()
@@ -1480,39 +1491,45 @@ private struct IsolatedBottomIntercomDeck: View {
     private var pttHeadlineText: String {
         if audioManager.isPushToTalkPressed {
             if audioManager.isLatchedHandsFreePTT {
-                return "🎙️ HANDS-FREE TALKING (AUTO-STOP ON SILENCE)"
+                return "🎙️ TALKING HANDS-FREE (0.6s AUTO-CUTOFF)"
             } else if radioManager.isPaired, let partner = radioManager.connectedPartnerName {
-                return "🎙️ TRANSMITTING TO \(partner.uppercased())..."
+                return "🎙️ TRANSMITTING LIVE TO \(partner.uppercased())..."
             } else {
-                return "🎙️ RECORDING VOICE TEST... (SPEAK NOW)"
+                return "🎙️ MIC LIVE (PAIR PARTNER TO TRANSMIT)"
             }
-        } else if audioManager.isPlayingBackAudio {
-            return "🔊 PLAYING BACK VOICE..."
         } else if audioManager.isReceivingPartnerVoice {
             return "🔊 \(radioManager.connectedPartnerName?.uppercased() ?? "PARTNER") IS SPEAKING..."
+        } else if audioManager.isPlayingBackAudio {
+            return "🔊 REPLAYING VOICE MESSAGE..."
         } else if audioManager.isOpenMicEnabled {
-            return audioManager.isVoiceGateOpen ? "🎙️ VOICE GATE OPEN • TRANSMITTING" : "OPEN MIC • HANDS-FREE STANDBY"
+            if audioManager.isMuted {
+                return "🔇 LIVE CALL MUTED • TAP BAR TO UNMUTE"
+            }
+            return audioManager.isVoiceGateOpen ? "📞 LIVE CALL • TRANSMITTING YOUR VOICE" : "📞 LIVE BIKE CALL ACTIVE (HANDS-FREE)"
         } else {
-            let verb = settings.pttTriggerStyle == .tapToLatch ? "TAP TO TALK" : "HOLD TO TALK"
-            return radioManager.isPaired ? "\(verb) TO \(radioManager.connectedPartnerName?.uppercased() ?? "PARTNER")" : "\(verb) (SOLO MIC TEST)"
+            let verb = settings.pttTriggerStyle == .tapToLatch ? "1-TAP TO TALK" : "HOLD TO TALK"
+            return radioManager.isPaired ? "\(verb) TO \(radioManager.connectedPartnerName?.uppercased() ?? "PARTNER")" : "\(verb) (PTT MODE)"
         }
     }
     
     private var pttSubtitleText: String {
         if audioManager.isPushToTalkPressed {
             if audioManager.isLatchedHandsFreePTT {
-                return "Tap bar or headset button to stop (or pause speaking for 2s)"
+                return "Tap bar or pause speaking for 0.6s to finish"
             }
-            return radioManager.isPaired ? "Release thumb when finished speaking" : "Release thumb to hear your voice play back"
+            return "Streaming live in real time (0.04s) • Release when done"
+        } else if audioManager.isReceivingPartnerVoice {
+            return "Live incoming audio via \(audioManager.audioRouteDescription)"
         } else if audioManager.isPlayingBackAudio {
             return "Playing through \(audioManager.audioRouteDescription)"
-        } else if audioManager.isReceivingPartnerVoice {
-            return "Live incoming intercom via \(audioManager.audioRouteDescription)"
         } else if audioManager.isOpenMicEnabled {
-            return radioManager.isPaired ? "Auto-transmits when you speak above wind noise" : "Speak to test Wind-Noise Gate"
+            if audioManager.isMuted {
+                return "Microphone is OFF • You can still hear your partner"
+            }
+            return "Speak anytime like a phone call • 0.38s wind squelch • Tap bar to Mute"
         } else {
             let headsetHint = settings.headsetButtonPTTEnabled ? " • Or tap Headset Play button" : ""
-            return "\(audioManager.audioRouteDescription)\(headsetHint)"
+            return "Mic is OFF until pressed • \(audioManager.audioRouteDescription)\(headsetHint)"
         }
     }
 }
@@ -1531,6 +1548,28 @@ struct HomeBaseMapMarker: View {
                     .foregroundColor(.black)
             }
             Text("Home")
+                .font(.system(size: 10, weight: .heavy, design: .rounded))
+                .foregroundColor(.white)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.black.opacity(0.75)))
+        }
+    }
+}
+
+struct WorkBaseMapMarker: View {
+    var body: some View {
+        VStack(spacing: 2) {
+            ZStack {
+                Circle()
+                    .fill(CockpitTheme.neonCyan)
+                    .frame(width: 32, height: 32)
+                    .shadow(radius: 4)
+                Image(systemName: "briefcase.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.black)
+            }
+            Text("Work")
                 .font(.system(size: 10, weight: .heavy, design: .rounded))
                 .foregroundColor(.white)
                 .padding(.horizontal, 6)
@@ -1658,7 +1697,7 @@ struct PartnerMapMarker: View {
     }
 }
 
-// MARK: - ⚙️ SETTINGS, HOME ADDRESS & MAINTENANCE GARAGE SHEET
+// MARK: - ⚙️ SETTINGS, HOME/WORK ADDRESS & MAINTENANCE GARAGE SHEET
 struct SettingsAndGarageSheet: View {
     @ObservedObject var vm: BikeSyncViewModel
     @ObservedObject var radioManager: MultipeerRadioManager
@@ -1666,25 +1705,26 @@ struct SettingsAndGarageSheet: View {
     @ObservedObject var metricsManager: RideMetricsManager
     @Environment(\.dismiss) private var dismiss
     @State private var isEditingHomeAddress = false
+    @State private var isEditingWorkAddress = false
     @State private var isAddingFavoritePlace = false
     @State private var editedBikeName: String = ""
     
     var body: some View {
         NavigationStack {
             List {
-                // 1. HOME BASE ADDRESS MAINTENANCE
+                // 1. HOME & WORK ADDRESS MAINTENANCE (Google Maps Style)
                 Section {
                     if let home = vm.navManager.homeBase {
                         HStack(spacing: 12) {
                             Image(systemName: "house.circle.fill")
-                                .font(.system(size: 32))
+                                .font(.system(size: 30))
                                 .foregroundColor(CockpitTheme.neonAmber)
                             
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("Saved Home Base")
+                                Text("Saved Home Address")
                                     .font(.system(size: 15, weight: .bold))
                                 Text(home.subtitle)
-                                    .font(.system(size: 13))
+                                    .font(.system(size: 12))
                                     .foregroundColor(.secondary)
                             }
                             
@@ -1698,40 +1738,89 @@ struct SettingsAndGarageSheet: View {
                             .tint(CockpitTheme.neonAmber)
                             .foregroundColor(.black)
                         }
-                        .padding(.vertical, 4)
-                    } else {
-                        Text("No Home Base address saved yet.")
-                            .font(.system(size: 14))
-                            .foregroundColor(.secondary)
+                        .padding(.vertical, 3)
                     }
                     
                     Button {
                         isEditingHomeAddress = true
                     } label: {
-                        Label(vm.navManager.homeBase == nil ? "Type Street Address for Home Base..." : "Change Home Street Address...", systemImage: "magnifyingglass")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(CockpitTheme.neonCyan)
+                        Label(vm.navManager.homeBase == nil ? "Set Home Street Address..." : "Change Home Street Address...", systemImage: "house.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(CockpitTheme.neonAmber)
                     }
                     
                     Button {
                         vm.setHomeBaseAsCurrentLocation()
                     } label: {
-                        Label("Set Current GPS Position as Home Base", systemImage: "location.fill")
-                            .font(.system(size: 15, weight: .medium))
+                        Label("Use Current GPS as Home", systemImage: "location.fill")
+                            .font(.system(size: 14, weight: .medium))
                     }
                     
                     if vm.navManager.homeBase != nil {
                         Button(role: .destructive) {
                             vm.navManager.clearHomeBase()
-                            vm.showToast("Home Base Cleared")
+                            vm.showToast("Home Cleared")
                         } label: {
-                            Label("Clear Saved Home Base", systemImage: "trash")
+                            Label("Clear Saved Home", systemImage: "trash")
+                                .font(.system(size: 13))
+                        }
+                    }
+                    
+                    Divider()
+                    
+                    if let work = vm.navManager.workBase {
+                        HStack(spacing: 12) {
+                            Image(systemName: "briefcase.circle.fill")
+                                .font(.system(size: 30))
+                                .foregroundColor(CockpitTheme.neonCyan)
+                            
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Saved Work Address")
+                                    .font(.system(size: 15, weight: .bold))
+                                Text(work.subtitle)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.secondary)
+                            }
+                            
+                            Spacer()
+                            
+                            Button("Route") {
+                                vm.navigateWork()
+                                dismiss()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(CockpitTheme.neonCyan)
+                            .foregroundColor(.black)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    
+                    Button {
+                        isEditingWorkAddress = true
+                    } label: {
+                        Label(vm.navManager.workBase == nil ? "Set Work Street Address..." : "Change Work Street Address...", systemImage: "briefcase.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(CockpitTheme.neonCyan)
+                    }
+                    
+                    Button {
+                        vm.setWorkBaseAsCurrentLocation()
+                    } label: {
+                        Label("Use Current GPS as Work", systemImage: "location.fill")
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                    
+                    if vm.navManager.workBase != nil {
+                        Button(role: .destructive) {
+                            vm.navManager.clearWorkBase()
+                            vm.showToast("Work Cleared")
+                        } label: {
+                            Label("Clear Saved Work", systemImage: "trash")
+                                .font(.system(size: 13))
                         }
                     }
                 } header: {
-                    Text("Home Base Address")
-                } footer: {
-                    Text("Your Home Base can be any street address, trailhead, or parking spot.")
+                    Text("Home & Work Addresses")
                 }
                 
                 // 2. SAVED / FAVORITE PLACES
@@ -1851,7 +1940,7 @@ struct SettingsAndGarageSheet: View {
                     Text("Saved partners with Auto-Reconnect enabled will automatically link up whenever both phones open BikeSync.")
                 }
                 
-                // 4. INTERCOM AUDIO, MUSIC MIXING & HANDS-FREE PTT
+                // 4. INTERCOM AUDIO, CALL MODE, HEADSET TESTING & MUSIC MIXING
                 Section {
                     HStack {
                         Label("Bluetooth Audio Output", systemImage: "airpodspro")
@@ -1861,6 +1950,15 @@ struct SettingsAndGarageSheet: View {
                             .foregroundColor(.secondary)
                         BluetoothAudioRoutePicker()
                             .frame(width: 34, height: 34)
+                    }
+                    
+                    Picker("Intercom Mode", selection: Binding(
+                        get: { vm.settings.intercomMode },
+                        set: { audioManager.setIntercomOperatingMode($0) }
+                    )) {
+                        ForEach(IntercomOperatingMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
                     }
                     
                     Picker("Music & Podcast Behavior", selection: $vm.settings.backgroundAudioMixMode) {
@@ -1875,7 +1973,28 @@ struct SettingsAndGarageSheet: View {
                         }
                     }
                     
-                    Toggle("Headset Play/Pause Button Triggers PTT", isOn: $vm.settings.headsetButtonPTTEnabled)
+                    Toggle("Headset Play/Pause Button Triggers PTT/Mute", isOn: $vm.settings.headsetButtonPTTEnabled)
+                    
+                    // Dedicated Headset & Microphone Test Controls (Moved from Main Screen into Settings!)
+                    Button {
+                        audioManager.runThreeSecondHeadsetMicTest()
+                    } label: {
+                        HStack {
+                            Image(systemName: audioManager.isRunningSettingsMicTest ? "waveform.circle.fill" : "mic.badge.plus")
+                                .foregroundColor(audioManager.isRunningSettingsMicTest ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
+                            Text(audioManager.isRunningSettingsMicTest ? "Recording 3s Voice Test... Speak Now!" : "Test Microphone & Headset (3s Record & Playback)")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(audioManager.isRunningSettingsMicTest ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
+                        }
+                    }
+                    
+                    Button {
+                        audioManager.runQuickSpeakerAndHeadsetTest()
+                    } label: {
+                        Label("Test Speaker & Headset Beep Tone", systemImage: "speaker.wave.3.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(CockpitTheme.neonCyan)
+                    }
                     
                     Toggle("Speed-Adaptive Wind Volume Boost", isOn: $vm.settings.speedAdaptiveVolumeEnabled)
                     
@@ -1923,13 +2042,48 @@ struct SettingsAndGarageSheet: View {
                     }
                     .padding(.vertical, 4)
                     
-                    Toggle("Spoken Voice Alerts", isOn: $vm.settings.voicePromptsEnabled)
+                    Toggle("Spoken Voice Alerts (Master)", isOn: $vm.settings.voicePromptsEnabled)
                     Toggle("Walkie-Talkie PTT Chirp Tone", isOn: $vm.settings.walkieChirpEnabled)
-                    Toggle("Mic Loopback Test (Hear Yourself)", isOn: $audioManager.isLoopbackTestEnabled)
                 } header: {
-                    Text("Audio, Music Ducking & Hands-Free PTT")
+                    Text("Audio, Headset Testing & Live Call Setup")
                 } footer: {
-                    Text("When 'Headset Play/Pause Button Triggers PTT' is enabled, tapping the button on your AirPods, Shokz, or handlebar media remote toggles talking hands-free.")
+                    Text("Choose between Push-to-Talk (Walkie-Talkie) and Live Bike Call (hands-free phone-call mode with a fast 0.38s wind squelch and 1-tap Mute).")
+                }
+                
+                // 5. RIDE WITH GPS STYLE NAVIGATION AUDIO PROMPTS & OFFLINE MAPS
+                Section {
+                    Toggle("Pre-Turn Advance Warning (250 ft before turn)", isOn: $vm.settings.navAdvanceTurnPromptEnabled)
+                    Toggle("Final Turn Prompt (At the intersection)", isOn: $vm.settings.navFinalTurnPromptEnabled)
+                    Toggle("Off-Course Warning Alert (> 180 ft off route)", isOn: $vm.settings.navOffCourseAlertEnabled)
+                    Toggle("Automatic Rerouting When Off Course", isOn: $vm.settings.navAutoRerouteEnabled)
+                    Toggle("Destination & Waypoint Arrival Prompts", isOn: $vm.settings.navArrivalPromptEnabled)
+                    
+                    Button {
+                        vm.navManager.downloadOfflineMapForArea(center: vm.locationManager.effectiveCoordinate, radiusMiles: 5.0) { summary in
+                            vm.showToast("Offline Map Ready: \(summary)")
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: vm.navManager.isDownloadingOfflineMap ? "arrow.down.circle.dotted" : "arrow.down.doc.fill")
+                                .foregroundColor(CockpitTheme.neonGreen)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(vm.navManager.isDownloadingOfflineMap ? "Downloading Offline Map Tiles (\(Int(vm.navManager.offlineMapDownloadProgress * 100))%)..." : "Download Offline Map (5-Mile Radius & Route)")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundColor(CockpitTheme.neonGreen)
+                                if let cached = vm.navManager.lastCachedOfflineAreaSummary {
+                                    Text(cached)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                } else {
+                                    Text("Pre-caches street & trail tiles for offline riding without cell coverage")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Navigation Audio Prompts & Offline Maps")
                 }
                 
                 // 5. WEATHER, SUNSET & ELEVATION HUD TOGGLES
@@ -1998,11 +2152,21 @@ struct SettingsAndGarageSheet: View {
             .sheet(isPresented: $isEditingHomeAddress) {
                 AddressPickerSheet(
                     vm: vm,
-                    title: "Set Home Base Address",
+                    title: "Set Home Address",
                     prompt: "Type your home street address..."
                 ) { chosenDest in
                     vm.navManager.setHomeBaseFromAddress(chosenDest)
-                    vm.showToast("Home Base Updated: \(chosenDest.name)")
+                    vm.showToast("Home Updated: \(chosenDest.name)")
+                }
+            }
+            .sheet(isPresented: $isEditingWorkAddress) {
+                AddressPickerSheet(
+                    vm: vm,
+                    title: "Set Work Address",
+                    prompt: "Type your work street address..."
+                ) { chosenDest in
+                    vm.navManager.setWorkBaseFromAddress(chosenDest)
+                    vm.showToast("Work Updated: \(chosenDest.name)")
                 }
             }
             .sheet(isPresented: $isAddingFavoritePlace) {
@@ -2221,8 +2385,8 @@ struct DestinationSearchSheet: View {
                         }
                     }
                     
-                    // Quick Actions & Home Base
-                    Section("Home Base & Map Pin") {
+                    // Quick Actions: Home, Work, Pin Drop & Offline Map Download
+                    Section("Home, Work & Offline Map") {
                         if let home = vm.navManager.homeBase {
                             Button(action: {
                                 vm.navigateHome()
@@ -2233,7 +2397,7 @@ struct DestinationSearchSheet: View {
                                         .font(.system(size: 24))
                                         .foregroundColor(CockpitTheme.neonAmber)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("Route to Home Base")
+                                        Text("Route to Home")
                                             .font(.system(size: 15, weight: .bold))
                                             .foregroundColor(.primary)
                                         Text(home.subtitle)
@@ -2256,8 +2420,46 @@ struct DestinationSearchSheet: View {
                                     vm.isSettingsSheetPresented = true
                                 }
                             }) {
-                                Label("Set Up Your Home Base Address...", systemImage: "house.badge.plus")
+                                Label("Set Up Your Home Address...", systemImage: "house.badge.plus")
                                     .foregroundColor(CockpitTheme.neonAmber)
+                            }
+                        }
+                        
+                        if let work = vm.navManager.workBase {
+                            Button(action: {
+                                vm.navigateWork()
+                                dismiss()
+                            }) {
+                                HStack {
+                                    Image(systemName: "briefcase.circle.fill")
+                                        .font(.system(size: 24))
+                                        .foregroundColor(CockpitTheme.neonCyan)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Route to Work")
+                                            .font(.system(size: 15, weight: .bold))
+                                            .foregroundColor(.primary)
+                                        Text(work.subtitle)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("Go")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .background(Capsule().fill(CockpitTheme.neonCyan))
+                                }
+                            }
+                        } else {
+                            Button(action: {
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                    vm.isSettingsSheetPresented = true
+                                }
+                            }) {
+                                Label("Set Up Your Work Address...", systemImage: "briefcase.fill")
+                                    .foregroundColor(CockpitTheme.neonCyan)
                             }
                         }
                         
@@ -2270,6 +2472,78 @@ struct DestinationSearchSheet: View {
                             Label("Drop a Pin Directly on Map", systemImage: "mappin.and.ellipse")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundColor(CockpitTheme.neonCyan)
+                        }
+                        
+                        Button(action: {
+                            vm.navManager.downloadOfflineMapForArea(center: vm.locationManager.effectiveCoordinate, radiusMiles: 5.0) { summary in
+                                vm.showToast("Offline Map Ready: \(summary)")
+                            }
+                        }) {
+                            HStack {
+                                Image(systemName: vm.navManager.isDownloadingOfflineMap ? "arrow.down.circle.dotted" : "arrow.down.doc.fill")
+                                    .foregroundColor(CockpitTheme.neonGreen)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(vm.navManager.isDownloadingOfflineMap ? "Caching Offline Map Tiles (\(Int(vm.navManager.offlineMapDownloadProgress * 100))%)..." : "Download Offline Map for Area & Route (5-Mi Radius)")
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundColor(CockpitTheme.neonGreen)
+                                    if let cached = vm.navManager.lastCachedOfflineAreaSummary {
+                                        Text(cached)
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    
+                    // Recent Searches (with 1-Tap Clear Recent Searches)
+                    if !vm.navManager.recentSearches.isEmpty && query.isEmpty {
+                        Section {
+                            ForEach(vm.navManager.recentSearches) { place in
+                                HStack {
+                                    Button {
+                                        vm.selectDestinationAndSync(place)
+                                        dismiss()
+                                    } label: {
+                                        HStack {
+                                            Image(systemName: "clock.arrow.circlepath")
+                                                .font(.system(size: 20))
+                                                .foregroundColor(CockpitTheme.neonCyan)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(place.name)
+                                                    .font(.system(size: 15, weight: .semibold))
+                                                    .foregroundColor(.primary)
+                                                if !place.subtitle.isEmpty {
+                                                    Text(place.subtitle)
+                                                        .font(.system(size: 12))
+                                                        .foregroundColor(.secondary)
+                                                }
+                                            }
+                                            Spacer()
+                                            Text("Route")
+                                                .font(.system(size: 12, weight: .bold))
+                                                .foregroundColor(.black)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(Capsule().fill(CockpitTheme.neonCyan))
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .onDelete { offsets in
+                                vm.navManager.removeRecentSearches(at: offsets)
+                            }
+                        } header: {
+                            HStack {
+                                Text("Recent Searches")
+                                Spacer()
+                                Button("Clear") {
+                                    vm.navManager.clearRecentSearches()
+                                }
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(CockpitTheme.neonCoral)
+                            }
                         }
                     }
                     

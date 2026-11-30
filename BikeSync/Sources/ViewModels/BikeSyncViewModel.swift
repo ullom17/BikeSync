@@ -42,6 +42,9 @@ public final class BikeSyncViewModel: ObservableObject {
     private var lastDistanceWarningTime: TimeInterval = 0
     private var lastBatteryWarningLevel: Int = 100
     private var lastMapPartnerCoordUpdateTime: TimeInterval = 0
+    private var hasSnappedToInitialTrailZoom: Bool = false
+    /// Default trail-level camera altitude distance in meters (~380m = detailed trail & street view, 3x closer than standard city zoom)
+    public var currentCameraDistanceMeters: Double = 380.0
     private let notificationHaptic = UINotificationFeedbackGenerator()
     
     /// Coordinates for the live Bike-to-Bike dashed tether line on the map (using DGPS-corrected partner coordinate)
@@ -136,6 +139,10 @@ public final class BikeSyncViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] loc in
                 guard let self = self else { return }
+                if !self.hasSnappedToInitialTrailZoom && loc.horizontalAccuracy > 0 && loc.horizontalAccuracy < 100 {
+                    self.hasSnappedToInitialTrailZoom = true
+                    self.applyTrailZoomCamera(at: loc.coordinate)
+                }
                 self.audioManager.currentCyclingSpeedMph = self.locationManager.currentSpeedMph
                 self.weatherManager.updateLocationAndHeading(
                     coordinate: loc.coordinate,
@@ -168,6 +175,17 @@ public final class BikeSyncViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.recalculatePartnerDisplay()
+            }
+            .store(in: &cancellables)
+        
+        radioManager.$pendingInvitation
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] invite in
+                guard let self = self else { return }
+                if invite != nil {
+                    self.notificationHaptic.notificationOccurred(.warning)
+                }
+                self.objectWillChange.send()
             }
             .store(in: &cancellables)
     }
@@ -323,9 +341,38 @@ public final class BikeSyncViewModel: ObservableObject {
         }
     }
     
-    // MARK: - Navigation, Ride Plan Sync & Camera Controls
+    // MARK: - Navigation, Trail Zoom, Compass & Camera Controls
+    public func applyTrailZoomCamera(at coord: CLLocationCoordinate2D? = nil) {
+        let targetCoord = coord ?? locationManager.effectiveCoordinate
+        let heading = settings.followHeadingMode ? locationManager.currentHeadingDegrees : 0.0
+        let pitch = settings.followHeadingMode ? 32.0 : 0.0
+        mapPosition = .camera(
+            MapCamera(
+                centerCoordinate: targetCoord,
+                distance: currentCameraDistanceMeters,
+                heading: heading,
+                pitch: pitch
+            )
+        )
+    }
+    
+    public func zoomInMap() {
+        currentCameraDistanceMeters = max(90.0, currentCameraDistanceMeters * 0.55)
+        applyTrailZoomCamera()
+    }
+    
+    public func zoomOutMap() {
+        currentCameraDistanceMeters = min(28000.0, currentCameraDistanceMeters * 1.8)
+        applyTrailZoomCamera()
+    }
+    
     public func recenterOnUser() {
-        mapPosition = .userLocation(followsHeading: settings.followHeadingMode, fallback: .automatic)
+        currentCameraDistanceMeters = 380.0
+        if settings.followHeadingMode {
+            mapPosition = .userLocation(followsHeading: true, fallback: .automatic)
+        } else {
+            applyTrailZoomCamera()
+        }
     }
     
     public func frameBothRidersOnMap() {
@@ -337,8 +384,8 @@ public final class BikeSyncViewModel: ObservableObject {
         }
         let centerLat = (myCoord.latitude + partnerCoord.latitude) / 2.0
         let centerLon = (myCoord.longitude + partnerCoord.longitude) / 2.0
-        let spanLat = max(0.0025, abs(myCoord.latitude - partnerCoord.latitude) * 2.2)
-        let spanLon = max(0.0025, abs(myCoord.longitude - partnerCoord.longitude) * 2.2)
+        let spanLat = max(0.0018, abs(myCoord.latitude - partnerCoord.latitude) * 2.2)
+        let spanLon = max(0.0018, abs(myCoord.longitude - partnerCoord.longitude) * 2.2)
         
         let region = MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
@@ -350,8 +397,13 @@ public final class BikeSyncViewModel: ObservableObject {
     
     public func toggleHeadingFollowMode() {
         settings.followHeadingMode.toggle()
-        mapPosition = .userLocation(followsHeading: settings.followHeadingMode, fallback: .automatic)
-        showToast(settings.followHeadingMode ? "3D Course-Up Compass Active" : "North-Up Map Active")
+        if settings.followHeadingMode {
+            mapPosition = .userLocation(followsHeading: true, fallback: .automatic)
+            showToast("Heading-Up Active (Rotates With Phone Direction)")
+        } else {
+            applyTrailZoomCamera()
+            showToast("North-Up Active (Locked to North)")
+        }
     }
     
     public func cycleMapStyle() {
@@ -376,19 +428,38 @@ public final class BikeSyncViewModel: ObservableObject {
     public func setHomeBaseAsCurrentLocation() {
         let coord = locationManager.effectiveCoordinate
         navManager.setHomeBase(to: coord)
-        showToast("Current Location Saved as Home Base")
+        showToast("Current Location Saved as Home")
+    }
+    
+    public func setWorkBaseAsCurrentLocation() {
+        let coord = locationManager.effectiveCoordinate
+        navManager.setWorkBase(to: coord)
+        showToast("Current Location Saved as Work")
     }
     
     public func navigateHome() {
         let start = locationManager.effectiveCoordinate
         if navManager.homeBase != nil {
-            navManager.navigateToHome(from: start) { [weak self] dest in
+            navManager.navigateToHome(from: start) { [weak self] _ in
                 self?.recenterOnUser()
                 self?.shareCurrentRidePlanWithPartner()
-                self?.showToast("Routing to Home Base")
+                self?.showToast("Routing to Home")
             }
         } else {
-            setHomeBaseAsCurrentLocation()
+            isSettingsSheetPresented = true
+        }
+    }
+    
+    public func navigateWork() {
+        let start = locationManager.effectiveCoordinate
+        if navManager.workBase != nil {
+            navManager.navigateToWork(from: start) { [weak self] _ in
+                self?.recenterOnUser()
+                self?.shareCurrentRidePlanWithPartner()
+                self?.showToast("Routing to Work")
+            }
+        } else {
+            isSettingsSheetPresented = true
         }
     }
     
@@ -466,9 +537,12 @@ extension BikeSyncViewModel: MultipeerRadioDelegate {
             locationManager.resetDGPSCalibration()
             locationManager.setBLEProximityRangingActive(!manager.isVirtualPartnerActive)
             if !manager.isVirtualPartnerActive {
-                // Disable local voice echo automatically when paired with a real partner so your own voice doesn't echo back during live intercom calls
                 audioManager.isLoopbackTestEnabled = false
                 broadcastCurrentTelemetry()
+            }
+            // If user selected Live Bike Call mode, automatically activate the hands-free voice call upon pairing
+            if settings.intercomMode == .liveBikeCall && !audioManager.isOpenMicEnabled {
+                audioManager.setIntercomOperatingMode(.liveBikeCall)
             }
             recalculatePartnerDisplay()
             showToast("Paired with \(name) ✅")

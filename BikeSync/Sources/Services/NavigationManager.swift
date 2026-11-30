@@ -31,7 +31,9 @@ public struct RouteStepItem: Identifiable {
 
 public final class NavigationManager: NSObject, ObservableObject {
     @Published public var homeBase: NavDestination?
+    @Published public var workBase: NavDestination?
     @Published public var savedPlaces: [NavDestination] = []
+    @Published public var recentSearches: [NavDestination] = []
     
     // Multi-Stop Ride Plan Support
     @Published public var ridePlanStops: [NavDestination] = []
@@ -48,7 +50,13 @@ public final class NavigationManager: NSObject, ObservableObject {
     @Published public var remainingDistanceMiles: Double?
     @Published public var estimatedTimeMinutes: Double?
     @Published public var isCalculatingRoute: Bool = false
+    @Published public var isOffCourse: Bool = false
     @Published public var searchErrorMessage: String?
+    
+    // Offline Map Tile Pre-Cache Downloader State
+    @Published public var isDownloadingOfflineMap: Bool = false
+    @Published public var offlineMapDownloadProgress: Double = 0.0
+    @Published public var lastCachedOfflineAreaSummary: String?
     
     // Breadcrumbs for 100% offline retracing
     @Published public private(set) var breadcrumbs: [CLLocationCoordinate2D] = []
@@ -61,18 +69,29 @@ public final class NavigationManager: NSObject, ObservableObject {
     private var searchCompleter = MKLocalSearchCompleter()
     private var currentSearch: MKLocalSearch?
     private let geocoder = CLGeocoder()
+    private var activeSnapshotters: [MKMapSnapshotter] = []
     
     private let homeDefaultsKey = "com.bikesync.homeBase.v2"
+    private let workDefaultsKey = "com.bikesync.workBase.v1"
     private let savedPlacesKey = "com.bikesync.savedPlaces.v2"
+    private let recentSearchesKey = "com.bikesync.recentSearches.v1"
+    private let offlineCacheSummaryKey = "com.bikesync.offlineCacheSummary.v1"
+    
     private var lastRecordedBreadcrumb: CLLocation?
-    private var lastAnnouncedStepID: UUID?
+    private var lastAdvanceAnnouncedStepID: UUID?
+    private var lastFinalAnnouncedStepID: UUID?
+    private var hasAnnouncedArrivalForDestination: String?
+    private var lastOffCourseWarningTime: TimeInterval = 0
     
     public var onSpeakTurnInstruction: ((String) -> Void)?
     
     public override init() {
         super.init()
         loadSavedHomeBase()
+        loadSavedWorkBase()
         loadSavedPlaces()
+        loadRecentSearches()
+        lastCachedOfflineAreaSummary = UserDefaults.standard.string(forKey: offlineCacheSummaryKey)
         searchCompleter.delegate = self
         searchCompleter.resultTypes = [.address, .pointOfInterest, .query]
     }
@@ -80,7 +99,7 @@ public final class NavigationManager: NSObject, ObservableObject {
     // MARK: - Home Base Management (GPS or Any Street Address)
     public func setHomeBaseFromAddress(_ destination: NavDestination) {
         let home = NavDestination(
-            name: "Home Base",
+            name: "Home",
             subtitle: destination.subtitle.isEmpty ? destination.name : "\(destination.name) • \(destination.subtitle)",
             latitude: destination.latitude,
             longitude: destination.longitude,
@@ -92,7 +111,7 @@ public final class NavigationManager: NSObject, ObservableObject {
         persistHomeBase(home)
     }
     
-    public func setHomeBase(to coordinate: CLLocationCoordinate2D, name: String = "Home Base", subtitle: String = "Saved GPS Location") {
+    public func setHomeBase(to coordinate: CLLocationCoordinate2D, name: String = "Home", subtitle: String = "Saved GPS Location") {
         let dest = NavDestination(name: name, subtitle: subtitle, latitude: coordinate.latitude, longitude: coordinate.longitude, categoryIcon: "house.fill")
         DispatchQueue.main.async {
             self.homeBase = dest
@@ -106,7 +125,7 @@ public final class NavigationManager: NSObject, ObservableObject {
             let city = pm.locality ?? ""
             let sub = [street, city].filter { !$0.isEmpty }.joined(separator: ", ")
             if !sub.isEmpty {
-                let updated = NavDestination(name: "Home Base", subtitle: sub, latitude: coordinate.latitude, longitude: coordinate.longitude, categoryIcon: "house.fill")
+                let updated = NavDestination(name: "Home", subtitle: sub, latitude: coordinate.latitude, longitude: coordinate.longitude, categoryIcon: "house.fill")
                 DispatchQueue.main.async {
                     self.homeBase = updated
                 }
@@ -139,6 +158,110 @@ public final class NavigationManager: NSObject, ObservableObject {
         guard let home = homeBase else { return }
         setDestination(home, from: currentLoc)
         completion?(home)
+    }
+    
+    // MARK: - Work Address Management (Google Maps Style)
+    public func setWorkBaseFromAddress(_ destination: NavDestination) {
+        let work = NavDestination(
+            name: "Work",
+            subtitle: destination.subtitle.isEmpty ? destination.name : "\(destination.name) • \(destination.subtitle)",
+            latitude: destination.latitude,
+            longitude: destination.longitude,
+            categoryIcon: "briefcase.fill"
+        )
+        DispatchQueue.main.async {
+            self.workBase = work
+        }
+        persistWorkBase(work)
+    }
+    
+    public func setWorkBase(to coordinate: CLLocationCoordinate2D, name: String = "Work", subtitle: String = "Saved GPS Location") {
+        let dest = NavDestination(name: name, subtitle: subtitle, latitude: coordinate.latitude, longitude: coordinate.longitude, categoryIcon: "briefcase.fill")
+        DispatchQueue.main.async {
+            self.workBase = dest
+        }
+        persistWorkBase(dest)
+        
+        let loc = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        geocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
+            guard let self = self, let pm = placemarks?.first else { return }
+            let street = [pm.subThoroughfare, pm.thoroughfare].compactMap { $0 }.joined(separator: " ")
+            let city = pm.locality ?? ""
+            let sub = [street, city].filter { !$0.isEmpty }.joined(separator: ", ")
+            if !sub.isEmpty {
+                let updated = NavDestination(name: "Work", subtitle: sub, latitude: coordinate.latitude, longitude: coordinate.longitude, categoryIcon: "briefcase.fill")
+                DispatchQueue.main.async {
+                    self.workBase = updated
+                }
+                self.persistWorkBase(updated)
+            }
+        }
+    }
+    
+    public func clearWorkBase() {
+        DispatchQueue.main.async {
+            self.workBase = nil
+        }
+        UserDefaults.standard.removeObject(forKey: workDefaultsKey)
+    }
+    
+    private func persistWorkBase(_ dest: NavDestination) {
+        if let encoded = try? JSONEncoder().encode(dest) {
+            UserDefaults.standard.set(encoded, forKey: workDefaultsKey)
+        }
+    }
+    
+    private func loadSavedWorkBase() {
+        if let data = UserDefaults.standard.data(forKey: workDefaultsKey),
+           let saved = try? JSONDecoder().decode(NavDestination.self, from: data) {
+            self.workBase = saved
+        }
+    }
+    
+    public func navigateToWork(from currentLoc: CLLocationCoordinate2D, completion: ((NavDestination) -> Void)? = nil) {
+        guard let work = workBase else { return }
+        setDestination(work, from: currentLoc)
+        completion?(work)
+    }
+    
+    // MARK: - Recent Searches History & Clearing
+    public func recordRecentSearch(_ place: NavDestination) {
+        guard place.name != "Home" && place.name != "Home Base" && place.name != "Work" && place.name != "Dropped Pin" else {
+            return
+        }
+        DispatchQueue.main.async {
+            self.recentSearches.removeAll { $0.name == place.name && abs($0.latitude - place.latitude) < 0.001 }
+            self.recentSearches.insert(place, at: 0)
+            if self.recentSearches.count > 15 {
+                self.recentSearches = Array(self.recentSearches.prefix(15))
+            }
+            self.persistRecentSearches()
+        }
+    }
+    
+    public func removeRecentSearches(at offsets: IndexSet) {
+        recentSearches.remove(atOffsets: offsets)
+        persistRecentSearches()
+    }
+    
+    public func clearRecentSearches() {
+        DispatchQueue.main.async {
+            self.recentSearches.removeAll()
+        }
+        UserDefaults.standard.removeObject(forKey: recentSearchesKey)
+    }
+    
+    private func persistRecentSearches() {
+        if let encoded = try? JSONEncoder().encode(recentSearches) {
+            UserDefaults.standard.set(encoded, forKey: recentSearchesKey)
+        }
+    }
+    
+    private func loadRecentSearches() {
+        if let data = UserDefaults.standard.data(forKey: recentSearchesKey),
+           let saved = try? JSONDecoder().decode([NavDestination].self, from: data) {
+            self.recentSearches = saved
+        }
     }
     
     // MARK: - Saved / Favorite Places Management
@@ -182,6 +305,7 @@ public final class NavigationManager: NSObject, ObservableObject {
     
     // MARK: - Multi-Stop Ride Plan Builder & Sync
     public func addStopToRidePlan(_ stop: NavDestination, from currentLoc: CLLocationCoordinate2D) {
+        recordRecentSearch(stop)
         DispatchQueue.main.async {
             if self.ridePlanStops.isEmpty {
                 if let existing = self.currentDestination {
@@ -205,9 +329,12 @@ public final class NavigationManager: NSObject, ObservableObject {
         activeStopIndex += 1
         let nextDest = ridePlanStops[activeStopIndex]
         currentDestination = nextDest
+        hasAnnouncedArrivalForDestination = nil
         calculateRoute(from: currentLoc, to: nextDest.coordinate)
         rebuildUpcomingLegPreview(from: currentLoc)
-        onSpeakTurnInstruction?("Advancing to Stop \(activeStopIndex + 1): \(nextDest.name)")
+        if AppSettingsManager.shared.navArrivalPromptEnabled {
+            onSpeakTurnInstruction?("Advancing to Stop \(activeStopIndex + 1): \(nextDest.name)")
+        }
     }
     
     public func removeStopFromRidePlan(at index: Int, from currentLoc: CLLocationCoordinate2D) {
@@ -235,6 +362,7 @@ public final class NavigationManager: NSObject, ObservableObject {
             self.activeStopIndex = min(max(0, plan.activeStopIndex), plan.stops.count - 1)
             let target = plan.stops[self.activeStopIndex]
             self.currentDestination = target
+            self.hasAnnouncedArrivalForDestination = nil
             self.isReverseBreadcrumbActive = false
             self.calculateRoute(from: currentLoc, to: target.coordinate)
             self.rebuildUpcomingLegPreview(from: currentLoc)
@@ -288,11 +416,14 @@ public final class NavigationManager: NSObject, ObservableObject {
     
     // MARK: - Destination & Routing
     public func setDestination(_ destination: NavDestination, from currentLoc: CLLocationCoordinate2D) {
+        recordRecentSearch(destination)
         DispatchQueue.main.async {
             self.ridePlanStops = [destination]
             self.activeStopIndex = 0
             self.upcomingLegsPreviewCoordinates = []
             self.currentDestination = destination
+            self.hasAnnouncedArrivalForDestination = nil
+            self.isOffCourse = false
             self.isReverseBreadcrumbActive = false
             self.searchErrorMessage = nil
         }
@@ -313,6 +444,7 @@ public final class NavigationManager: NSObject, ObservableObject {
             self.nextStepDistance = nil
             self.remainingDistanceMiles = nil
             self.estimatedTimeMinutes = nil
+            self.isOffCourse = false
             self.isReverseBreadcrumbActive = false
             self.isCalculatingRoute = false
         }
@@ -321,6 +453,7 @@ public final class NavigationManager: NSObject, ObservableObject {
     public func calculateRoute(from start: CLLocationCoordinate2D, to end: CLLocationCoordinate2D) {
         DispatchQueue.main.async {
             self.isCalculatingRoute = true
+            self.isOffCourse = false
         }
         
         let request = MKDirections.Request()
@@ -371,36 +504,80 @@ public final class NavigationManager: NSObject, ObservableObject {
         }
     }
     
+    // MARK: - Live Navigation Progress, Granular Turn Audio Prompts & Off-Course Detection
     public func updateLiveNavigationProgress(userLocation: CLLocation) {
         guard let dest = currentDestination else { return }
         let destLoc = CLLocation(latitude: dest.latitude, longitude: dest.longitude)
         let directMeters = userLocation.distance(from: destLoc)
         let directFeet = directMeters * 3.28084
+        let settings = AppSettingsManager.shared
         
-        // Auto-advance to next stop if multi-stop plan is active and rider arrives within 100 feet
-        if directFeet < 100 && ridePlanStops.count > 1 && (activeStopIndex + 1) < ridePlanStops.count {
-            advanceToNextStop(from: userLocation.coordinate)
-            return
+        // 1. Check Arrival at Destination or Multi-Stop Waypoint (< 95 feet)
+        if directFeet < 95 {
+            if ridePlanStops.count > 1 && (activeStopIndex + 1) < ridePlanStops.count {
+                advanceToNextStop(from: userLocation.coordinate)
+                return
+            } else if hasAnnouncedArrivalForDestination != dest.id {
+                hasAnnouncedArrivalForDestination = dest.id
+                nextStepInstruction = "Arrived at \(dest.name)"
+                nextStepDistance = "0 ft"
+                if settings.navArrivalPromptEnabled {
+                    onSpeakTurnInstruction?("You have arrived at \(dest.name).")
+                }
+            }
         }
         
         let miles = directMeters * 0.000621371
         remainingDistanceMiles = miles
         estimatedTimeMinutes = max(1, (miles / 12.0) * 60.0)
         
+        // 2. Check Off-Course Drift (> 180 feet away from active route polyline)
+        if routeCoordinates.count >= 2 && !isReverseBreadcrumbActive && !isCalculatingRoute {
+            let minDistFeet = minimumDistanceToPolylineInFeet(from: userLocation)
+            let now = Date().timeIntervalSince1970
+            if minDistFeet > 185.0 {
+                if !isOffCourse {
+                    isOffCourse = true
+                }
+                if (now - lastOffCourseWarningTime) > 25.0 {
+                    lastOffCourseWarningTime = now
+                    if settings.navOffCourseAlertEnabled {
+                        onSpeakTurnInstruction?("Off course. \(Int(minDistFeet)) feet from route.")
+                    }
+                    if settings.navAutoRerouteEnabled {
+                        calculateRoute(from: userLocation.coordinate, to: dest.coordinate)
+                        return
+                    }
+                }
+            } else if isOffCourse && minDistFeet < 90.0 {
+                isOffCourse = false
+            }
+        }
+        
         if routeSteps.isEmpty {
             return
         }
         
+        // 3. Check Pre-Turn Advance Prompt (250 ft) and Final Intersection Prompt (65 ft)
         if let firstStep = routeSteps.first {
             let stepLoc = CLLocation(latitude: firstStep.coordinate.latitude, longitude: firstStep.coordinate.longitude)
             let distToStepFeet = userLocation.distance(from: stepLoc) * 3.28084
             
-            if distToStepFeet < 250 && lastAnnouncedStepID != firstStep.id {
-                lastAnnouncedStepID = firstStep.id
-                onSpeakTurnInstruction?("In \(Int(max(20, distToStepFeet))) feet, \(firstStep.instructions)")
+            if distToStepFeet < 260 && distToStepFeet >= 80 && lastAdvanceAnnouncedStepID != firstStep.id {
+                lastAdvanceAnnouncedStepID = firstStep.id
+                if settings.navAdvanceTurnPromptEnabled {
+                    onSpeakTurnInstruction?("In \(Int(round(distToStepFeet / 10.0) * 10)) feet, \(firstStep.instructions)")
+                }
             }
             
-            if distToStepFeet < 55 && routeSteps.count > 1 {
+            if distToStepFeet < 70 && lastFinalAnnouncedStepID != firstStep.id {
+                lastFinalAnnouncedStepID = firstStep.id
+                if settings.navFinalTurnPromptEnabled {
+                    onSpeakTurnInstruction?(firstStep.instructions)
+                }
+            }
+            
+            if distToStepFeet < 50 && routeSteps.count > 1 {
                 routeSteps.removeFirst()
             }
             
@@ -409,6 +586,89 @@ public final class NavigationManager: NSObject, ObservableObject {
                 let dFeet = userLocation.distance(from: sLoc) * 3.28084
                 nextStepInstruction = currentStep.instructions
                 nextStepDistance = dFeet < 1000 ? String(format: "%.0f ft", max(10, dFeet)) : String(format: "%.1f mi", dFeet / 5280.0)
+            }
+        }
+    }
+    
+    private func minimumDistanceToPolylineInFeet(from userLoc: CLLocation) -> Double {
+        guard !routeCoordinates.isEmpty else { return 0 }
+        var minMeters = Double.greatestFiniteMagnitude
+        // Sample polyline vertices (stride by max(1, count/60) for <0.05ms cost)
+        let strideStep = max(1, routeCoordinates.count / 60)
+        var idx = 0
+        while idx < routeCoordinates.count {
+            let pt = routeCoordinates[idx]
+            let d = userLoc.distance(from: CLLocation(latitude: pt.latitude, longitude: pt.longitude))
+            if d < minMeters { minMeters = d }
+            idx += strideStep
+        }
+        return minMeters * 3.28084
+    }
+    
+    // MARK: - Offline Map Area & Trail Tile Pre-Cache Downloader
+    /// Pre-warms Apple MapKit's persistent vector street & trail tile cache across 5 zoom scales around the rider/route
+    public func downloadOfflineMapForArea(center: CLLocationCoordinate2D, radiusMiles: Double = 5.0, completion: ((String) -> Void)? = nil) {
+        guard !isDownloadingOfflineMap else { return }
+        activeSnapshotters.forEach { $0.cancel() }
+        activeSnapshotters.removeAll()
+        
+        DispatchQueue.main.async {
+            self.isDownloadingOfflineMap = true
+            self.offlineMapDownloadProgress = 0.05
+        }
+        
+        var regionsToCache: [MKCoordinateRegion] = [
+            MKCoordinateRegion(center: center, latitudinalMeters: 900, longitudinalMeters: 900),
+            MKCoordinateRegion(center: center, latitudinalMeters: 2400, longitudinalMeters: 2400),
+            MKCoordinateRegion(center: center, latitudinalMeters: 6000, longitudinalMeters: 6000),
+            MKCoordinateRegion(center: center, latitudinalMeters: radiusMiles * 1609.34, longitudinalMeters: radiusMiles * 1609.34)
+        ]
+        
+        if let dest = currentDestination {
+            let midLat = (center.latitude + dest.latitude) / 2.0
+            let midLon = (center.longitude + dest.longitude) / 2.0
+            let spanLat = max(0.015, abs(center.latitude - dest.latitude) * 1.4)
+            let spanLon = max(0.015, abs(center.longitude - dest.longitude) * 1.4)
+            regionsToCache.append(
+                MKCoordinateRegion(
+                    center: CLLocationCoordinate2D(latitude: midLat, longitude: midLon),
+                    span: MKCoordinateSpan(latitudeDelta: min(2.0, spanLat), longitudeDelta: min(2.0, spanLon))
+                )
+            )
+            regionsToCache.append(
+                MKCoordinateRegion(center: dest.coordinate, latitudinalMeters: 1500, longitudinalMeters: 1500)
+            )
+        }
+        
+        let totalCount = regionsToCache.count
+        var completedCount = 0
+        
+        for region in regionsToCache {
+            let options = MKMapSnapshotter.Options()
+            options.region = region
+            options.size = CGSize(width: 600, height: 600)
+            options.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+            
+            let snapshotter = MKMapSnapshotter(options: options)
+            activeSnapshotters.append(snapshotter)
+            
+            snapshotter.start(with: DispatchQueue.global(qos: .utility)) { [weak self] _, _ in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    completedCount += 1
+                    self.offlineMapDownloadProgress = Double(completedCount) / Double(totalCount)
+                    
+                    if completedCount >= totalCount {
+                        self.isDownloadingOfflineMap = false
+                        self.activeSnapshotters.removeAll()
+                        let timestamp = Date().formatted(date: .abbreviated, time: .shortened)
+                        let routeNote = self.currentDestination != nil ? " + Route to \(self.currentDestination!.name)" : ""
+                        let summary = "Cached \(Int(radiusMiles))-mi radius\(routeNote) (\(timestamp))"
+                        self.lastCachedOfflineAreaSummary = summary
+                        UserDefaults.standard.set(summary, forKey: self.offlineCacheSummaryKey)
+                        completion?(summary)
+                    }
+                }
             }
         }
     }
