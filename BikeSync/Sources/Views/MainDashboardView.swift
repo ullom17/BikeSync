@@ -160,35 +160,36 @@ public struct MainDashboardView: View {
             }
             .ignoresSafeArea()
             
-            // 2. FLOATING RIGHT-SIDE MAP ACTION DOCK
-            HStack {
-                Spacer()
-                rightActionDock
-                    .padding(.trailing, 12)
+            // 2. MODE-SPECIFIC MAP OVERLAYS (Route Preview, Focused Active Ride, or Pre-Ride Explore)
+            if vm.isRoutePreviewActive {
+                routePreviewOverlay
+            } else if vm.isInFocusedRideMode {
+                focusedRideOverlay
+            } else if vm.selectedTab == .map {
+                exploreMapOverlay
+            } else {
+                embeddedTabContainer
             }
             
-            // 3. TOP & BOTTOM COCKPIT OVERLAYS
-            VStack(spacing: 8) {
-                topCockpitStack
-                    .padding(.horizontal, 12)
-                    .padding(.top, 4)
-                
-                if let toast = vm.toastBannerMessage {
-                    toastPill(text: toast)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-                
-                if vm.isDropPinModeActive {
-                    dropPinInstructionBanner
+            // 3. FLOATING 4-TAB BAR (Visible whenever NOT in Focused Ride Mode or Route Preview)
+            if !vm.isInFocusedRideMode && !vm.isRoutePreviewActive {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    bottomTabBar
                         .padding(.horizontal, 12)
-                        .transition(.scale.combined(with: .opacity))
+                        .padding(.bottom, 4)
                 }
-                
-                Spacer(minLength: 0)
-                
-                bottomControlDeck
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
+            }
+            
+            // 4. GLOBAL TOAST BANNER
+            if let toast = vm.toastBannerMessage {
+                VStack {
+                    toastPill(text: toast)
+                        .padding(.top, 56)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    Spacer()
+                }
+                .allowsHitTesting(false)
             }
         }
         .sheet(isPresented: $vm.isSearchSheetPresented) {
@@ -234,7 +235,8 @@ public struct MainDashboardView: View {
                 onOpenLogbook: {
                     vm.metricsManager.lastRideSummary = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        vm.isLogbookSheetPresented = true
+                        vm.isFullHubExpandedDuringRide = false
+                        vm.selectedTab = .logbook
                     }
                 },
                 onDismiss: {
@@ -252,6 +254,7 @@ public struct MainDashboardView: View {
                         && !vm.isPairingSheetPresented
                         && !vm.isSettingsSheetPresented
                         && !vm.isSearchSheetPresented
+                        && !(vm.selectedTab == .settings && !vm.isInFocusedRideMode && !vm.isRoutePreviewActive)
                 },
                 set: { _ in }
             ),
@@ -271,49 +274,669 @@ public struct MainDashboardView: View {
         }
     }
     
-    // MARK: - Top Cockpit Stack
-    private var topCockpitStack: some View {
-        VStack(spacing: 8) {
-            // Turn-by-Turn Navigation Banner (Visible when navigating)
-            if let dest = vm.navManager.currentDestination {
-                turnByTurnBanner(destination: dest)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+    // MARK: - Case A: Route Preview Overlay ("Let's Ride" Confirmation Flow)
+    private var routePreviewOverlay: some View {
+        ZStack {
+            HStack {
+                Spacer()
+                routePreviewRightDock
+                    .padding(.trailing, 12)
             }
             
-            // Primary Speedometer & Partner Selector Row (Isolated Subviews for 120Hz Map Stability)
-            HStack(spacing: 8) {
-                IsolatedSpeedometerCard(
-                    locationManager: vm.locationManager,
-                    settings: vm.settings
-                ) {
-                    vm.isSettingsSheetPresented = true
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button(action: {
+                        vm.cancelRoutePreview()
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("Cancel")
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(glassCardBackground(cornerRadius: 16))
+                    }
+                    .buttonStyle(.plain)
+                    
+                    HStack(spacing: 6) {
+                        Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(CockpitTheme.neonCyan)
+                        Text(vm.navManager.ridePlanStops.count > 1 ? "\(vm.navManager.ridePlanStops.count)-Stop Route Preview" : "Route Preview")
+                            .font(.system(size: 13, weight: .heavy, design: .rounded))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(glassCardBackground(cornerRadius: 16))
+                    
+                    Spacer()
+                    
+                    if vm.radioManager.isPaired {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(CockpitTheme.neonGreen)
+                                .frame(width: 6, height: 6)
+                            Text("Partner Sync")
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                .foregroundColor(CockpitTheme.neonGreen)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(glassCardBackground(cornerRadius: 16))
+                    }
                 }
-                partnerRadarCard
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                
+                Spacer(minLength: 0)
+                
+                routePreviewCard
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+            }
+        }
+    }
+    
+    private var routePreviewCard: some View {
+        let destName = vm.navManager.currentDestination?.name ?? "Selected Destination"
+        let destSubtitle = vm.navManager.currentDestination?.subtitle ?? ""
+        
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(CockpitTheme.neonCyan.opacity(0.2))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "bicycle")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(CockpitTheme.neonCyan)
+                }
+                
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(vm.navManager.ridePlanStops.count > 1 ? "\(vm.navManager.ridePlanStops.count) Stops • \(destName)" : destName)
+                        .font(.system(size: 16, weight: .black, design: .rounded))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    if !destSubtitle.isEmpty {
+                        Text(destSubtitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.68))
+                            .lineLimit(1)
+                    }
+                }
+                
+                Spacer(minLength: 4)
             }
             
-            // 4-Metric Cycling Computer Strip (Isolated Subview so 1Hz timer never redraws Map)
-            Button(action: {
-                vm.isLogbookSheetPresented = true
-            }) {
-                IsolatedRideComputerStrip(metricsManager: vm.metricsManager)
+            if vm.navManager.ridePlanStops.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(vm.navManager.ridePlanStops.enumerated()), id: \.element.id) { idx, stop in
+                            Text("\(idx + 1). \(stop.name)")
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                .foregroundColor(.black)
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(idx == 0 ? CockpitTheme.neonCyan : CockpitTheme.neonAmber))
+                        }
+                    }
+                }
             }
-            .buttonStyle(.plain)
             
-            // Live Weather, Headwind/Tailwind & Sunset Countdown Strip (Individually Toggleable)
-            if vm.settings.showSunsetCountdown || vm.settings.showWeatherTemperature || vm.settings.showWindHeadwindIndicator {
-                IsolatedWeatherAndSunsetStrip(
-                    weatherManager: vm.weatherManager,
-                    settings: vm.settings
+            // 3 Metric Chips: Distance, Est. Time, Turns
+            HStack(spacing: 8) {
+                routePreviewMetricChip(
+                    icon: "road.lanes",
+                    label: "DISTANCE",
+                    value: vm.navManager.isCalculatingRoute
+                        ? "..."
+                        : String(format: "%.1f mi", vm.navManager.remainingDistanceMiles ?? 0.0),
+                    tint: CockpitTheme.neonCyan
+                )
+                routePreviewMetricChip(
+                    icon: "clock.fill",
+                    label: "EST. TIME",
+                    value: vm.navManager.isCalculatingRoute
+                        ? "..."
+                        : String(format: "%.0f min", vm.navManager.estimatedTimeMinutes ?? 1.0),
+                    tint: CockpitTheme.neonAmber
+                )
+                routePreviewMetricChip(
+                    icon: "arrow.triangle.turn.up.right.diamond.fill",
+                    label: "TURNS",
+                    value: vm.navManager.isCalculatingRoute
+                        ? "..."
+                        : "\(max(1, vm.navManager.routeSteps.count)) steps",
+                    tint: CockpitTheme.neonGreen
                 )
             }
             
-            // Live Elevation Profile Sparkline Strip (Visible during active ride when enabled)
-            if vm.settings.showLiveGradeAndElevationChart {
-                IsolatedElevationSparklineStrip(
+            // Secondary Pill Row: + Add Stop, Turn List, Cache Offline
+            HStack(spacing: 8) {
+                Button(action: {
+                    vm.openAddStopSearch()
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus.circle.fill")
+                        Text("+ Add Stop")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(CockpitTheme.neonAmber)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(Color.white.opacity(0.1)))
+                }
+                .buttonStyle(.plain)
+                
+                Button(action: {
+                    vm.isRouteStepsSheetPresented = true
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "list.bullet")
+                        Text("Turn List")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(Color.white.opacity(0.1)))
+                }
+                .buttonStyle(.plain)
+                
+                Button(action: {
+                    vm.navManager.downloadOfflineMapForArea(center: vm.locationManager.effectiveCoordinate, radiusMiles: 5.0) { summary in
+                        vm.showToast("Offline Map Ready: \(summary)")
+                    }
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: vm.navManager.isDownloadingOfflineMap ? "arrow.down.circle.dotted" : "arrow.down.doc.fill")
+                        Text(vm.navManager.isDownloadingOfflineMap ? "Caching..." : "Cache Offline")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(CockpitTheme.neonGreen)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(Color.white.opacity(0.1)))
+                }
+                .buttonStyle(.plain)
+                
+                Spacer(minLength: 0)
+            }
+            
+            // Primary Action Row: Cancel + Let's Ride!
+            HStack(spacing: 10) {
+                Button(action: {
+                    vm.cancelRoutePreview()
+                }) {
+                    Text("Cancel")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 14)
+                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.white.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+                
+                Button(action: {
+                    vm.confirmRoutePreviewAndRide()
+                }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bicycle")
+                            .font(.system(size: 16, weight: .black))
+                        Text(vm.metricsManager.isRideActive ? "Update & Ride" : "Let's Ride")
+                            .font(.system(size: 16, weight: .black, design: .rounded))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundColor(.black)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(CockpitTheme.neonGreen))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(glassCardBackground(cornerRadius: 24))
+    }
+    
+    private func routePreviewMetricChip(icon: String, label: String, value: String, tint: Color) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(tint)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label)
+                    .font(.system(size: 8, weight: .heavy, design: .rounded))
+                    .foregroundColor(.white.opacity(0.55))
+                Text(value)
+                    .font(.system(size: 13, weight: .black, design: .rounded))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.08)))
+    }
+    
+    // MARK: - Case B: Focused Active Ride Overlay (Uncluttered Ride Data Cluster + +Stop + Hub)
+    private var focusedRideOverlay: some View {
+        ZStack {
+            HStack {
+                Spacer()
+                activeRideRightDock
+                    .padding(.trailing, 12)
+            }
+            
+            VStack(spacing: 8) {
+                VStack(spacing: 8) {
+                    if let dest = vm.navManager.currentDestination {
+                        turnByTurnBanner(destination: dest)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    
+                    IsolatedUnifiedRideDataCard(
+                        locationManager: vm.locationManager,
+                        metricsManager: vm.metricsManager,
+                        weatherManager: vm.weatherManager,
+                        settings: vm.settings,
+                        radioManager: vm.radioManager,
+                        distanceStringToPartner: vm.distanceStringToPartner,
+                        partnerRelativePosition: vm.partnerRelativePosition,
+                        displayedPartnerBatteryPercent: vm.displayedPartnerBatteryPercent,
+                        isPartnerExceedingDistanceAlert: vm.isPartnerExceedingDistanceAlert,
+                        onFrameBothBikes: { vm.frameBothRidersOnMap() }
+                    )
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                
+                if vm.isDropPinModeActive {
+                    dropPinInstructionBanner
+                        .padding(.horizontal, 12)
+                        .transition(.scale.combined(with: .opacity))
+                }
+                
+                Spacer(minLength: 0)
+                
+                IsolatedActiveRideBottomDeck(
+                    audioManager: vm.audioManager,
                     metricsManager: vm.metricsManager,
-                    locationManager: vm.locationManager
+                    radioManager: vm.radioManager,
+                    settings: vm.settings,
+                    onStartOrEndRide: { vm.startOrEndRide() }
                 )
+                .padding(11)
+                .background(glassCardBackground(cornerRadius: 24))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
             }
+        }
+    }
+    
+    // MARK: - Case C: Pre-Ride Explore Map Overlay (Clean Search + Home/Work + Record)
+    private var exploreMapOverlay: some View {
+        ZStack {
+            HStack {
+                Spacer()
+                exploreRightDock
+                    .padding(.trailing, 12)
+            }
+            
+            VStack(spacing: 8) {
+                VStack(spacing: 8) {
+                    if vm.metricsManager.isRideActive && vm.isFullHubExpandedDuringRide {
+                        activeRideReturnBanner
+                    }
+                    
+                    // Search Bar
+                    Button(action: {
+                        vm.openGeneralSearch()
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(CockpitTheme.neonCyan)
+                            
+                            Text(vm.navManager.currentDestination?.name ?? "Where to? Search trail, address, or park...")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(vm.navManager.currentDestination != nil ? .white : .white.opacity(0.72))
+                                .lineLimit(1)
+                            
+                            Spacer()
+                            
+                            if vm.navManager.currentDestination != nil {
+                                Button(action: {
+                                    vm.clearDestinationAndSync()
+                                }) {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 16))
+                                        .foregroundColor(.white.opacity(0.6))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(glassCardBackground(cornerRadius: 18))
+                    }
+                    .buttonStyle(.plain)
+                    
+                    // Home, Work & Quick Status Row
+                    HStack(spacing: 8) {
+                        Button(action: {
+                            vm.navigateHome()
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: vm.navManager.homeBase != nil ? "house.fill" : "house.badge.plus")
+                                Text("Home")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(vm.navManager.homeBase != nil ? .black : CockpitTheme.neonAmber)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(
+                                Group {
+                                    if vm.navManager.homeBase != nil {
+                                        Capsule().fill(CockpitTheme.neonAmber)
+                                    } else {
+                                        Capsule().stroke(CockpitTheme.neonAmber.opacity(0.65), lineWidth: 1.2)
+                                            .background(Capsule().fill(CockpitTheme.deepGlass))
+                                    }
+                                }
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        
+                        Button(action: {
+                            vm.navigateWork()
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "briefcase.fill")
+                                Text("Work")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(vm.navManager.workBase != nil ? .black : CockpitTheme.neonCyan)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(
+                                Group {
+                                    if vm.navManager.workBase != nil {
+                                        Capsule().fill(CockpitTheme.neonCyan)
+                                    } else {
+                                        Capsule().stroke(CockpitTheme.neonCyan.opacity(0.65), lineWidth: 1.2)
+                                            .background(Capsule().fill(CockpitTheme.deepGlass))
+                                    }
+                                }
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        
+                        // Partner Status Chip -> Opens Partners Tab
+                        Button(action: {
+                            vm.selectedTab = .partners
+                        }) {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(vm.radioManager.isPaired ? CockpitTheme.neonGreen : (vm.radioManager.discoveredRiders.isEmpty ? Color.white.opacity(0.4) : CockpitTheme.neonCyan))
+                                    .frame(width: 7, height: 7)
+                                Text(
+                                    vm.radioManager.isPaired
+                                    ? (vm.radioManager.connectedPartnerName ?? "Paired")
+                                    : (vm.radioManager.discoveredRiders.isEmpty ? "Solo" : "\(vm.radioManager.discoveredRiders.count) Nearby")
+                                )
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundColor(vm.radioManager.isPaired ? CockpitTheme.neonGreen : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(glassCardBackground(cornerRadius: 16))
+                        }
+                        .buttonStyle(.plain)
+                        
+                        Spacer(minLength: 0)
+                        
+                        if vm.settings.showWeatherTemperature, let temp = vm.weatherManager.temperatureFahrenheit {
+                            HStack(spacing: 4) {
+                                Image(systemName: vm.weatherManager.weatherSymbolName)
+                                    .foregroundColor(CockpitTheme.neonAmber)
+                                Text("\(temp)°F")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(glassCardBackground(cornerRadius: 16))
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                
+                if vm.isDropPinModeActive {
+                    dropPinInstructionBanner
+                        .padding(.horizontal, 12)
+                        .transition(.scale.combined(with: .opacity))
+                }
+                
+                Spacer(minLength: 0)
+                
+                // Bottom Pre-Ride Record / Return Pill sitting just above the 4-Tab Bar
+                HStack(spacing: 10) {
+                    if vm.metricsManager.isRideActive {
+                        Button(action: {
+                            vm.toggleFullHubDuringRide(false)
+                        }) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.uturn.backward.circle.fill")
+                                    .font(.system(size: 16, weight: .black))
+                                Text("Return to Active Ride")
+                                    .font(.system(size: 15, weight: .black, design: .rounded))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundColor(.black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(CockpitTheme.neonGreen))
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button(action: {
+                            vm.startOrEndRide()
+                        }) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "record.circle.fill")
+                                    .font(.system(size: 16, weight: .black))
+                                Text("Start Ride")
+                                    .font(.system(size: 15, weight: .black, design: .rounded))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundColor(.black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(CockpitTheme.neonGreen))
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                        }
+                        .buttonStyle(.plain)
+                        
+                        if vm.radioManager.isPaired {
+                            Button(action: {
+                                let nextMode: IntercomOperatingMode = vm.audioManager.isOpenMicEnabled ? .pushToTalk : .liveBikeCall
+                                vm.audioManager.setIntercomOperatingMode(nextMode)
+                            }) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: vm.audioManager.isOpenMicEnabled ? "phone.wave.2.fill" : "walkietalkie.fill")
+                                    Text(vm.audioManager.isOpenMicEnabled ? "Live Call" : "PTT Ready")
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                .foregroundColor(vm.audioManager.isOpenMicEnabled ? .black : .white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 13)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .fill(vm.audioManager.isOpenMicEnabled ? CockpitTheme.neonCyan : CockpitTheme.deepGlass)
+                                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(CockpitTheme.cardBorder, lineWidth: 1))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 74)
+            }
+        }
+    }
+    
+    // MARK: - Embedded Full-Screen Tabs (Partners, Logbook, Settings)
+    private var embeddedTabContainer: some View {
+        VStack(spacing: 0) {
+            if vm.metricsManager.isRideActive && vm.isFullHubExpandedDuringRide {
+                activeRideReturnBanner
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(UIColor.systemGroupedBackground))
+            }
+            
+            Group {
+                switch vm.selectedTab {
+                case .partners:
+                    PairingAndAudioSheet(
+                        vm: vm,
+                        radioManager: vm.radioManager,
+                        audioManager: vm.audioManager,
+                        isEmbeddedInTab: true
+                    )
+                case .logbook:
+                    RideLogbookSheet(
+                        vm: vm,
+                        metricsManager: vm.metricsManager,
+                        isEmbeddedInTab: true
+                    )
+                case .settings:
+                    SettingsAndGarageSheet(
+                        vm: vm,
+                        radioManager: vm.radioManager,
+                        audioManager: vm.audioManager,
+                        metricsManager: vm.metricsManager,
+                        isEmbeddedInTab: true
+                    )
+                case .map:
+                    EmptyView()
+                }
+            }
+            .padding(.bottom, 68)
+        }
+        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+    }
+    
+    private var activeRideReturnBanner: some View {
+        Button(action: {
+            vm.toggleFullHubDuringRide(false)
+        }) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(Color.black)
+                    .frame(width: 8, height: 8)
+                Text("ACTIVE RIDE • \(vm.metricsManager.formattedMovingTime) • \(String(format: "%.2f mi", vm.metricsManager.totalDistanceMiles))")
+                    .font(.system(size: 12, weight: .black, design: .rounded))
+                    .lineLimit(1)
+                Spacer()
+                Text("Return to Ride")
+                    .font(.system(size: 12, weight: .black, design: .rounded))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .black))
+            }
+            .foregroundColor(.black)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(CockpitTheme.neonGreen))
+            .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+    }
+    
+    // MARK: - 4-Tab Bottom Navigation Bar (Explore & Full Hub Mode Only)
+    private var bottomTabBar: some View {
+        HStack(spacing: 4) {
+            ForEach(AppTab.allCases) { tab in
+                let isSelected = vm.selectedTab == tab
+                Button(action: {
+                    vm.selectedTab = tab
+                }) {
+                    VStack(spacing: 3) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: iconForTab(tab))
+                                .font(.system(size: 17, weight: .bold))
+                            if tab == .partners && (vm.radioManager.isPaired || !vm.radioManager.discoveredRiders.isEmpty) {
+                                Circle()
+                                    .fill(vm.radioManager.isPaired ? CockpitTheme.neonGreen : CockpitTheme.neonCyan)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: 4, y: -2)
+                            }
+                        }
+                        Text(tab.rawValue)
+                            .font(.system(size: 10, weight: .heavy, design: .rounded))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundColor(isSelected ? .black : .white.opacity(0.75))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .fill(isSelected ? CockpitTheme.neonCyan : Color.clear)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(5)
+        .background(glassCardBackground(cornerRadius: 20))
+    }
+    
+    private func iconForTab(_ tab: AppTab) -> String {
+        switch tab {
+        case .map: return "map.fill"
+        case .partners: return "person.2.wave.2.fill"
+        case .logbook: return "clock.arrow.circlepath"
+        case .settings: return "gearshape.fill"
         }
     }
     
@@ -328,10 +951,10 @@ public struct MainDashboardView: View {
                         ZStack {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber.opacity(0.22) : CockpitTheme.neonCyan.opacity(0.22))
-                                .frame(width: 42, height: 42)
+                                .frame(width: 40, height: 40)
                             
                             Image(systemName: vm.navManager.isReverseBreadcrumbActive ? "arrow.uturn.backward" : "location.north.line.fill")
-                                .font(.system(size: 19, weight: .bold))
+                                .font(.system(size: 18, weight: .bold))
                                 .foregroundColor(vm.navManager.isReverseBreadcrumbActive ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
                         }
                         
@@ -389,17 +1012,15 @@ public struct MainDashboardView: View {
                 }
                 .buttonStyle(.plain)
                 
-                // Share Ride Plan with Partner Button
-                Button(action: {
-                    if vm.radioManager.isPaired {
+                // Share Ride Plan with Partner Button (when paired)
+                if vm.radioManager.isPaired {
+                    Button(action: {
                         vm.shareCurrentRidePlanWithPartner()
-                    } else {
-                        vm.isPairingSheetPresented = true
+                    }) {
+                        Image(systemName: "paperplane.circle.fill")
+                            .font(.system(size: 21))
+                            .foregroundColor(CockpitTheme.neonGreen)
                     }
-                }) {
-                    Image(systemName: "paperplane.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundColor(CockpitTheme.neonGreen)
                 }
                 
                 // Next Stop Button (when on a Multi-Stop Ride Plan)
@@ -408,7 +1029,7 @@ public struct MainDashboardView: View {
                         vm.advanceToNextRidePlanStop()
                     }) {
                         Image(systemName: "forward.end.circle.fill")
-                            .font(.system(size: 22))
+                            .font(.system(size: 21))
                             .foregroundColor(CockpitTheme.neonAmber)
                     }
                 }
@@ -417,132 +1038,45 @@ public struct MainDashboardView: View {
                     vm.clearDestinationAndSync()
                 }) {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 21))
+                        .font(.system(size: 20))
                         .foregroundColor(.white.opacity(0.6))
                 }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(glassCardBackground(cornerRadius: 18))
     }
     
-    // MARK: - Partner Radar & Pairing Card
-    private var partnerRadarCard: some View {
-        Button(action: {
-            vm.isPairingSheetPresented = true
-        }) {
-            HStack(spacing: 8) {
-                ZStack {
-                    Circle()
-                        .fill(
-                            vm.isPartnerExceedingDistanceAlert
-                            ? CockpitTheme.neonCoral.opacity(0.28)
-                            : (vm.radioManager.isPaired
-                               ? CockpitTheme.neonGreen.opacity(0.2)
-                               : (vm.radioManager.discoveredRiders.isEmpty ? Color.white.opacity(0.1) : CockpitTheme.neonCyan.opacity(0.22)))
-                        )
-                        .frame(width: 40, height: 40)
-                    
-                    if vm.radioManager.isPaired {
-                        Image(systemName: "location.north.fill")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundColor(vm.isPartnerExceedingDistanceAlert ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
-                            .rotationEffect(.degrees(vm.relativeArrowRotation))
-                    } else {
-                        Image(systemName: "person.2.wave.2.fill")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundColor(vm.radioManager.discoveredRiders.isEmpty ? CockpitTheme.neonCyan : CockpitTheme.neonGreen)
-                    }
-                }
-                
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(
-                                vm.isPartnerExceedingDistanceAlert
-                                ? CockpitTheme.neonCoral
-                                : (vm.radioManager.isPaired ? CockpitTheme.neonGreen : (vm.radioManager.discoveredRiders.isEmpty ? CockpitTheme.neonCyan : CockpitTheme.neonGreen))
-                            )
-                            .frame(width: 7, height: 7)
-                        
-                        Text(vm.distanceStringToPartner)
-                            .font(.system(size: 14, weight: .heavy, design: .rounded))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                        
-                        if let batt = vm.displayedPartnerBatteryPercent, vm.radioManager.isPaired {
-                            Text("\(batt)%")
-                                .font(.system(size: 9, weight: .black, design: .rounded))
-                                .foregroundColor(batt <= 20 ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1.5)
-                                .background(Capsule().fill(Color.white.opacity(0.12)))
-                        }
-                    }
-                    
-                    Text(vm.partnerRelativePosition)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(vm.radioManager.isPaired ? CockpitTheme.neonGreen : .white.opacity(0.65))
-                        .lineLimit(1)
-                }
-                
-                Spacer(minLength: 0)
-                
-                if vm.radioManager.isPaired {
-                    HStack(spacing: 4) {
-                        // 1-Tap Side-by-Side Zero Calibration Button
-                        Button(action: {
-                            vm.calibrateSideBySideZeroDistance()
-                        }) {
-                            Text("0ft")
-                                .font(.system(size: 10, weight: .black, design: .rounded))
-                                .foregroundColor(CockpitTheme.neonCyan)
-                                .frame(width: 28, height: 34)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.1)))
-                        }
-                        .buttonStyle(.plain)
-                        
-                        // Frame Both Bikes on Map Button
-                        Button(action: {
-                            vm.frameBothRidersOnMap()
-                        }) {
-                            Image(systemName: "arrow.up.left.and.down.right.magnifyingglass")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(CockpitTheme.neonGreen)
-                                .frame(width: 28, height: 34)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.1)))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.white.opacity(0.4))
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity)
-            .background(glassCardBackground(cornerRadius: 20))
-        }
-        .buttonStyle(.plain)
-    }
-    
-    // MARK: - Right-Side Floating Map Action Dock (Ride with GPS Style Zoom + Heading/North Toggle)
-    private var rightActionDock: some View {
+    // MARK: - Mode-Specific Floating Right-Side Map Docks
+    private var routePreviewRightDock: some View {
         VStack(spacing: 6) {
-            // 1. Zoom In (+)
             floatingDockButton(icon: "plus.magnifyingglass", label: "Zoom In", tint: CockpitTheme.neonCyan) {
                 vm.zoomInMap()
             }
-            
-            // 2. Zoom Out (-)
             floatingDockButton(icon: "minus.magnifyingglass", label: "Zoom Out", tint: CockpitTheme.neonCyan) {
                 vm.zoomOutMap()
             }
-            
-            // 3. North-Up vs Phone-Heading Toggle
+            floatingDockButton(icon: "arrow.up.left.and.down.right.magnifyingglass", label: "Fit", tint: CockpitTheme.neonGreen) {
+                if !vm.navManager.routeCoordinates.isEmpty {
+                    vm.frameCoordinatesOnMap(vm.navManager.routeCoordinates)
+                } else if let dest = vm.navManager.currentDestination {
+                    vm.frameDestination(dest)
+                }
+            }
+        }
+        .padding(5)
+        .background(glassCardBackground(cornerRadius: 22))
+    }
+    
+    private var exploreRightDock: some View {
+        VStack(spacing: 6) {
+            floatingDockButton(icon: "plus.magnifyingglass", label: "Zoom In", tint: CockpitTheme.neonCyan) {
+                vm.zoomInMap()
+            }
+            floatingDockButton(icon: "minus.magnifyingglass", label: "Zoom Out", tint: CockpitTheme.neonCyan) {
+                vm.zoomOutMap()
+            }
             floatingDockButton(
                 icon: vm.settings.followHeadingMode ? "location.north.line.fill" : "safari.fill",
                 label: vm.settings.followHeadingMode ? "Heading" : "North",
@@ -551,8 +1085,6 @@ public struct MainDashboardView: View {
             ) {
                 vm.toggleHeadingFollowMode()
             }
-            
-            // 4. Recenter at Trail Zoom
             floatingDockButton(
                 icon: "location.fill",
                 label: "Center",
@@ -560,8 +1092,6 @@ public struct MainDashboardView: View {
             ) {
                 vm.recenterOnUser()
             }
-            
-            // 5. Interactive Pin Drop
             floatingDockButton(
                 icon: vm.isDropPinModeActive ? "mappin.slash" : "mappin.and.ellipse",
                 label: "Pin",
@@ -572,35 +1102,69 @@ public struct MainDashboardView: View {
                     vm.isDropPinModeActive.toggle()
                 }
             }
-            
-            // 6. Partner Management
-            floatingDockButton(
-                icon: "person.2.fill",
-                label: "Partners",
-                tint: vm.radioManager.isPaired ? CockpitTheme.neonGreen : .white
-            ) {
-                vm.isPairingSheetPresented = true
+        }
+        .padding(5)
+        .background(glassCardBackground(cornerRadius: 22))
+    }
+    
+    private var activeRideRightDock: some View {
+        VStack(spacing: 6) {
+            floatingDockButton(icon: "plus.magnifyingglass", label: "Zoom In", tint: CockpitTheme.neonCyan) {
+                vm.zoomInMap()
             }
-            
-            // 7. Quick Partner Alert Bell Menu
-            Menu {
-                ForEach(QuickAlertPing.allCases) { ping in
-                    Button {
-                        vm.sendQuickPingToPartner(ping)
-                    } label: {
-                        Label(ping.rawValue, systemImage: ping.icon)
+            floatingDockButton(icon: "minus.magnifyingglass", label: "Zoom Out", tint: CockpitTheme.neonCyan) {
+                vm.zoomOutMap()
+            }
+            floatingDockButton(
+                icon: vm.settings.followHeadingMode ? "location.north.line.fill" : "safari.fill",
+                label: vm.settings.followHeadingMode ? "Heading" : "North",
+                tint: CockpitTheme.neonCyan,
+                isActive: vm.settings.followHeadingMode
+            ) {
+                vm.toggleHeadingFollowMode()
+            }
+            floatingDockButton(
+                icon: "location.fill",
+                label: "Center",
+                tint: CockpitTheme.neonGreen
+            ) {
+                vm.recenterOnUser()
+            }
+            floatingDockButton(
+                icon: "plus.circle.fill",
+                label: "+ Stop",
+                tint: CockpitTheme.neonAmber
+            ) {
+                vm.openAddStopSearch()
+            }
+            if vm.radioManager.isPaired {
+                Menu {
+                    ForEach(QuickAlertPing.allCases) { ping in
+                        Button {
+                            vm.sendQuickPingToPartner(ping)
+                        } label: {
+                            Label(ping.rawValue, systemImage: ping.icon)
+                        }
                     }
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "bell.and.waves.left.and.right.fill")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(CockpitTheme.neonAmber)
+                        Text("Alert")
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.75))
+                            .lineLimit(1)
+                    }
+                    .frame(width: 42, height: 40)
                 }
-            } label: {
-                VStack(spacing: 2) {
-                    Image(systemName: "bell.and.waves.left.and.right.fill")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(CockpitTheme.neonAmber)
-                    Text("Alert")
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.75))
-                }
-                .frame(width: 42, height: 40)
+            }
+            floatingDockButton(
+                icon: "square.grid.2x2.fill",
+                label: "Hub",
+                tint: CockpitTheme.neonCyan
+            ) {
+                vm.toggleFullHubDuringRide(true)
             }
         }
         .padding(5)
@@ -616,104 +1180,15 @@ public struct MainDashboardView: View {
                 Text(label)
                     .font(.system(size: 8, weight: .bold, design: .rounded))
                     .foregroundColor(isActive ? .black.opacity(0.8) : .white.opacity(0.75))
+                    .lineLimit(1)
             }
-            .frame(width: 42, height: 42)
+            .frame(width: 42, height: 40)
             .background(
                 Circle()
                     .fill(isActive ? tint : Color.clear)
             )
         }
         .buttonStyle(.plain)
-    }
-    
-    // MARK: - Bottom Control Deck
-    private var bottomControlDeck: some View {
-        VStack(spacing: 8) {
-            // Quick Search, Home & Work Pill Bar (Google Maps / Ride with GPS Style)
-            HStack(spacing: 6) {
-                Button(action: {
-                    vm.isSearchSheetPresented = true
-                }) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(CockpitTheme.neonCyan)
-                        
-                        Text(vm.navManager.currentDestination?.name ?? "Where to? Search trail or address...")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(vm.navManager.currentDestination != nil ? .white : .white.opacity(0.7))
-                            .lineLimit(1)
-                        
-                        Spacer(minLength: 2)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                
-                // Quick "Home" Button
-                Button(action: {
-                    vm.navigateHome()
-                }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: vm.navManager.homeBase != nil ? "house.fill" : "house.badge.plus")
-                        Text("Home")
-                    }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(vm.navManager.homeBase != nil ? .black : CockpitTheme.neonAmber)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(
-                        Group {
-                            if vm.navManager.homeBase != nil {
-                                Capsule().fill(CockpitTheme.neonAmber)
-                            } else {
-                                Capsule().stroke(CockpitTheme.neonAmber.opacity(0.6), lineWidth: 1)
-                            }
-                        }
-                    )
-                }
-                .buttonStyle(.plain)
-                
-                // Quick "Work" Button (Google Maps Style)
-                Button(action: {
-                    vm.navigateWork()
-                }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "briefcase.fill")
-                        Text("Work")
-                    }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(vm.navManager.workBase != nil ? .black : CockpitTheme.neonCyan)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(
-                        Group {
-                            if vm.navManager.workBase != nil {
-                                Capsule().fill(CockpitTheme.neonCyan)
-                            } else {
-                                Capsule().stroke(CockpitTheme.neonCyan.opacity(0.6), lineWidth: 1)
-                            }
-                        }
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(glassCardBackground(cornerRadius: 18))
-            
-            // Main Action & Intercom Deck (Isolated Subview so 10Hz Audio Spectrum never redraws Map!)
-            IsolatedBottomIntercomDeck(
-                audioManager: vm.audioManager,
-                metricsManager: vm.metricsManager,
-                radioManager: vm.radioManager,
-                settings: vm.settings,
-                onStartOrEndRide: { vm.startOrEndRide() },
-                onOpenPairing: { vm.isPairingSheetPresented = true }
-            )
-            .padding(11)
-            .background(glassCardBackground(cornerRadius: 24))
-        }
     }
     
     // MARK: - Helper Overlays
@@ -776,65 +1251,220 @@ public struct MainDashboardView: View {
 
 // MARK: - Isolated High-Frequency Subviews (Prevents Rebuilding Map on Timer/Speed/Audio Ticks)
 
-private struct IsolatedSpeedometerCard: View {
+private struct IsolatedUnifiedRideDataCard: View {
     @ObservedObject var locationManager: LocationManager
+    @ObservedObject var metricsManager: RideMetricsManager
+    @ObservedObject var weatherManager: WeatherAndDaylightManager
     @ObservedObject var settings: AppSettingsManager
-    let onOpenSettings: () -> Void
+    @ObservedObject var radioManager: MultipeerRadioManager
+    let distanceStringToPartner: String
+    let partnerRelativePosition: String
+    let displayedPartnerBatteryPercent: Int?
+    let isPartnerExceedingDistanceAlert: Bool
+    let onFrameBothBikes: () -> Void
     
     var body: some View {
-        HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(String(format: "%.1f", locationManager.currentSpeedMph))
-                        .font(.system(size: 30, weight: .black, design: .rounded))
-                        .foregroundColor(.white)
-                        .contentTransition(.numericText())
-                    
-                    Text("MPH")
-                        .font(.system(size: 10, weight: .heavy, design: .rounded))
+        VStack(spacing: 7) {
+            // Primary 4-Column Ride Cluster (Speed | Distance | Time | Elev & Grade)
+            HStack(spacing: 0) {
+                VStack(spacing: 1) {
+                    Text("SPEED")
+                        .font(.system(size: 8, weight: .heavy, design: .rounded))
                         .foregroundColor(CockpitTheme.neonCyan)
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text(String(format: "%.1f", locationManager.currentSpeedMph))
+                            .font(.system(size: 21, weight: .black, design: .rounded))
+                            .foregroundColor(.white)
+                            .contentTransition(.numericText())
+                        Text("MPH")
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.6))
+                    }
                 }
+                .frame(maxWidth: .infinity)
                 
-                HStack(spacing: 5) {
-                    Label(locationManager.cardinalHeading, systemImage: "safari.fill")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.75))
-                    
-                    Text(String(format: "%.0f ft", locationManager.currentAltitudeFeet))
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                clusterDivider
+                
+                VStack(spacing: 1) {
+                    Text("DISTANCE")
+                        .font(.system(size: 8, weight: .heavy, design: .rounded))
                         .foregroundColor(.white.opacity(0.55))
-                    
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text(String(format: "%.2f", metricsManager.totalDistanceMiles))
+                            .font(.system(size: 19, weight: .black, design: .rounded))
+                            .foregroundColor(.white)
+                            .contentTransition(.numericText())
+                        Text("MI")
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.6))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                
+                clusterDivider
+                
+                let timerAlertColor: Color = (metricsManager.isAutoPaused || metricsManager.isPaused) ? CockpitTheme.neonAmber : .white
+                VStack(spacing: 1) {
+                    Text(metricsManager.isAutoPaused ? "AUTO-PAUSE" : (metricsManager.isPaused ? "PAUSED" : "TIME"))
+                        .font(.system(size: 8, weight: .heavy, design: .rounded))
+                        .foregroundColor(timerAlertColor == .white ? .white.opacity(0.55) : timerAlertColor)
+                    Text(metricsManager.formattedMovingTime)
+                        .font(.system(size: 19, weight: .black, design: .rounded))
+                        .foregroundColor(timerAlertColor)
+                        .contentTransition(.numericText())
+                }
+                .frame(maxWidth: .infinity)
+                
+                clusterDivider
+                
+                VStack(spacing: 1) {
+                    Text(settings.showLiveGradeAndElevationChart ? "ELEV / GRADE" : "AVG MPH")
+                        .font(.system(size: 8, weight: .heavy, design: .rounded))
+                        .foregroundColor(.white.opacity(0.55))
                     if settings.showLiveGradeAndElevationChart {
-                        let grade = locationManager.currentGradePercent
-                        Text(String(format: "%+.1f%%", grade))
-                            .font(.system(size: 9, weight: .black, design: .rounded))
-                            .foregroundColor(grade >= 2.5 ? CockpitTheme.neonAmber : (grade <= -2.5 ? CockpitTheme.neonCyan : CockpitTheme.neonGreen))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
+                        HStack(spacing: 3) {
+                            Text(String(format: "%.0fft", locationManager.currentAltitudeFeet))
+                                .font(.system(size: 13, weight: .black, design: .rounded))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            let grade = locationManager.currentGradePercent
+                            Text(String(format: "%+.1f%%", grade))
+                                .font(.system(size: 9, weight: .black, design: .rounded))
+                                .foregroundColor(grade >= 2.5 ? CockpitTheme.neonAmber : (grade <= -2.5 ? CockpitTheme.neonCyan : CockpitTheme.neonGreen))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.white.opacity(0.1)))
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Text(String(format: "%.1f", metricsManager.averageSpeedMph))
+                            .font(.system(size: 19, weight: .black, design: .rounded))
+                            .foregroundColor(.white)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            
+            // Secondary Telemetry Strip (Heading, Avg/Max, Optional Sunset/Weather, Optional Read-Only Partner Pill)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if radioManager.isPaired {
+                        Button(action: onFrameBothBikes) {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(isPartnerExceedingDistanceAlert ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
+                                    .frame(width: 6, height: 6)
+                                Text(distanceStringToPartner)
+                                    .font(.system(size: 10, weight: .black, design: .rounded))
+                                    .foregroundColor(isPartnerExceedingDistanceAlert ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
+                                Text(partnerRelativePosition)
+                                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                                    .foregroundColor(.white.opacity(0.85))
+                                if let batt = displayedPartnerBatteryPercent {
+                                    Text("• \(batt)%")
+                                        .font(.system(size: 9, weight: .black, design: .rounded))
+                                        .foregroundColor(batt <= 20 ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
+                                }
+                            }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
                             .background(Capsule().fill(Color.white.opacity(0.1)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    
+                    HStack(spacing: 3) {
+                        Image(systemName: "safari.fill")
+                            .foregroundColor(CockpitTheme.neonCyan)
+                        Text(locationManager.cardinalHeading)
+                    }
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                    
+                    Text(String(format: "Avg %.1f • Max %.0f", metricsManager.averageSpeedMph, metricsManager.maxSpeedMph))
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.85))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                    
+                    if settings.showSunsetCountdown {
+                        let mins = weatherManager.minutesUntilSunset ?? 120
+                        let tint: Color = mins <= 25 ? CockpitTheme.neonCoral : (mins <= 60 ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
+                        HStack(spacing: 3) {
+                            Image(systemName: "sunset.fill")
+                                .foregroundColor(tint)
+                            Text(weatherManager.sunsetCountdownText)
+                                .foregroundColor(.white)
+                        }
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                    }
+                    
+                    if settings.showWeatherTemperature {
+                        HStack(spacing: 3) {
+                            Image(systemName: weatherManager.weatherSymbolName)
+                                .foregroundColor(CockpitTheme.neonAmber)
+                            Text(weatherManager.temperatureFahrenheit != nil ? "\(weatherManager.temperatureFahrenheit!)°F" : "--°F")
+                                .foregroundColor(.white)
+                        }
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                    }
+                    
+                    if settings.showWindHeadwindIndicator {
+                        let isTailwind = weatherManager.relativeWindSummary.contains("Tailwind")
+                        let isHeadwind = weatherManager.relativeWindSummary.contains("Headwind")
+                        let windColor: Color = isTailwind ? CockpitTheme.neonGreen : (isHeadwind ? CockpitTheme.neonCoral : CockpitTheme.neonCyan)
+                        HStack(spacing: 3) {
+                            Image(systemName: "wind")
+                                .foregroundColor(windColor)
+                            Text(weatherManager.relativeWindSummary)
+                                .foregroundColor(.white)
+                        }
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
                     }
                 }
             }
             
-            Spacer(minLength: 2)
-            
-            Button(action: onOpenSettings) {
-                VStack(spacing: 2) {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(CockpitTheme.neonCyan)
-                    Text("Setup")
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.7))
+            // Optional Compact Elevation Profile Sparkline integrated cleanly at card bottom
+            if settings.showLiveGradeAndElevationChart && metricsManager.liveElevationProfileFeet.count >= 2 {
+                HStack(spacing: 8) {
+                    Text(String(format: "+%.0f ft climb", metricsManager.elevationGainFeet))
+                        .font(.system(size: 9, weight: .black, design: .rounded))
+                        .foregroundColor(CockpitTheme.neonGreen)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    
+                    ElevationProfileSparklineView(samples: metricsManager.liveElevationProfileFeet)
+                        .frame(height: 18)
                 }
-                .frame(width: 38, height: 42)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.08)))
             }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(CockpitTheme.deepGlass)
@@ -844,187 +1474,11 @@ private struct IsolatedSpeedometerCard: View {
                 .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
         )
     }
-}
-
-private struct IsolatedRideComputerStrip: View {
-    @ObservedObject var metricsManager: RideMetricsManager
     
-    var body: some View {
-        HStack(spacing: 0) {
-            computerCell(
-                label: "DISTANCE",
-                value: String(format: "%.2f", metricsManager.totalDistanceMiles),
-                unit: "MI"
-            )
-            
-            stripDivider
-            
-            computerCell(
-                label: metricsManager.isAutoPaused ? "AUTO-PAUSE" : (metricsManager.isPaused ? "PAUSED" : "RIDE TIME"),
-                value: metricsManager.formattedMovingTime,
-                unit: "",
-                highlightColor: (metricsManager.isAutoPaused || metricsManager.isPaused) ? CockpitTheme.neonAmber : .white
-            )
-            
-            stripDivider
-            
-            computerCell(
-                label: "AVG / MAX",
-                value: String(format: "%.1f / %.0f", metricsManager.averageSpeedMph, metricsManager.maxSpeedMph),
-                unit: "MPH"
-            )
-            
-            stripDivider
-            
-            computerCell(
-                label: "LOGBOOK",
-                value: "\(metricsManager.rideHistory.count)",
-                unit: "RIDES",
-                highlightColor: CockpitTheme.neonCyan
-            )
-        }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(CockpitTheme.deepGlass)
-                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThinMaterial))
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(CockpitTheme.cardBorder, lineWidth: 1))
-                .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
-        )
-    }
-    
-    private var stripDivider: some View {
+    private var clusterDivider: some View {
         Rectangle()
             .fill(Color.white.opacity(0.12))
-            .frame(width: 1, height: 22)
-    }
-    
-    private func computerCell(label: String, value: String, unit: String, highlightColor: Color = .white) -> some View {
-        VStack(spacing: 2) {
-            Text(label)
-                .font(.system(size: 9, weight: .heavy, design: .rounded))
-                .foregroundColor(highlightColor == .white ? .white.opacity(0.55) : highlightColor)
-            
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(value)
-                    .font(.system(size: 13, weight: .heavy, design: .rounded))
-                    .foregroundColor(highlightColor)
-                    .contentTransition(.numericText())
-                if !unit.isEmpty {
-                    Text(unit)
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.55))
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
-private struct IsolatedWeatherAndSunsetStrip: View {
-    @ObservedObject var weatherManager: WeatherAndDaylightManager
-    @ObservedObject var settings: AppSettingsManager
-    
-    var body: some View {
-        HStack(spacing: 8) {
-            if settings.showSunsetCountdown {
-                let mins = weatherManager.minutesUntilSunset ?? 120
-                let tint: Color = mins <= 25 ? CockpitTheme.neonCoral : (mins <= 60 ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
-                HStack(spacing: 4) {
-                    Image(systemName: "sunset.fill")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(tint)
-                    Text(weatherManager.sunsetCountdownText)
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Color.white.opacity(0.08)))
-            }
-            
-            if settings.showWeatherTemperature {
-                HStack(spacing: 4) {
-                    Image(systemName: weatherManager.weatherSymbolName)
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(CockpitTheme.neonAmber)
-                    Text(weatherManager.temperatureFahrenheit != nil ? "\(weatherManager.temperatureFahrenheit!)°F" : "--°F")
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundColor(.white)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Color.white.opacity(0.08)))
-            }
-            
-            if settings.showWindHeadwindIndicator {
-                let isTailwind = weatherManager.relativeWindSummary.contains("Tailwind")
-                let isHeadwind = weatherManager.relativeWindSummary.contains("Headwind")
-                let windColor: Color = isTailwind ? CockpitTheme.neonGreen : (isHeadwind ? CockpitTheme.neonCoral : CockpitTheme.neonCyan)
-                HStack(spacing: 4) {
-                    Image(systemName: "wind")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(windColor)
-                    Text(weatherManager.relativeWindSummary)
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Color.white.opacity(0.08)))
-            }
-            
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(CockpitTheme.deepGlass)
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.ultraThinMaterial))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CockpitTheme.cardBorder, lineWidth: 1))
-        )
-    }
-}
-
-private struct IsolatedElevationSparklineStrip: View {
-    @ObservedObject var metricsManager: RideMetricsManager
-    @ObservedObject var locationManager: LocationManager
-    
-    var body: some View {
-        if metricsManager.isRideActive && metricsManager.liveElevationProfileFeet.count >= 2 {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("ELEVATION")
-                        .font(.system(size: 8, weight: .heavy, design: .rounded))
-                        .foregroundColor(.white.opacity(0.55))
-                    Text(String(format: "+%.0f ft", metricsManager.elevationGainFeet))
-                        .font(.system(size: 11, weight: .black, design: .rounded))
-                        .foregroundColor(CockpitTheme.neonGreen)
-                }
-                
-                ElevationProfileSparklineView(samples: metricsManager.liveElevationProfileFeet)
-                    .frame(height: 22)
-                
-                Text(String(format: "%+.1f%%", locationManager.currentGradePercent))
-                    .font(.system(size: 11, weight: .black, design: .rounded))
-                    .foregroundColor(locationManager.currentGradePercent >= 2.0 ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(CockpitTheme.deepGlass)
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.ultraThinMaterial))
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CockpitTheme.cardBorder, lineWidth: 1))
-            )
-        }
+            .frame(width: 1, height: 24)
     }
 }
 
@@ -1065,74 +1519,63 @@ struct ElevationProfileSparklineView: View {
     }
 }
 
-private struct IsolatedBottomIntercomDeck: View {
+private struct IsolatedActiveRideBottomDeck: View {
     @ObservedObject var audioManager: AudioIntercomManager
     @ObservedObject var metricsManager: RideMetricsManager
     @ObservedObject var radioManager: MultipeerRadioManager
     @ObservedObject var settings: AppSettingsManager
     let onStartOrEndRide: () -> Void
-    let onOpenPairing: () -> Void
     
     var body: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                if !metricsManager.isRideActive {
-                    Button(action: onStartOrEndRide) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "play.fill")
-                            Text("Start Ride")
-                        }
-                        .font(.system(size: 13, weight: .heavy, design: .rounded))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 9)
-                        .background(Capsule().fill(CockpitTheme.neonGreen))
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Button(action: {
+                        metricsManager.togglePause()
+                    }) {
+                        Image(systemName: metricsManager.isPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 14, weight: .heavy))
+                            .foregroundColor(.black)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(CockpitTheme.neonAmber))
                     }
-                } else {
-                    HStack(spacing: 5) {
+                    
+                    if settings.showLapSplitButton {
                         Button(action: {
-                            metricsManager.togglePause()
+                            metricsManager.recordManualLapSplit()
                         }) {
-                            Image(systemName: metricsManager.isPaused ? "play.fill" : "pause.fill")
-                                .font(.system(size: 13, weight: .heavy))
-                                .foregroundColor(.black)
-                                .frame(width: 32, height: 32)
-                                .background(Circle().fill(CockpitTheme.neonAmber))
-                        }
-                        
-                        if settings.showLapSplitButton {
-                            Button(action: {
-                                metricsManager.recordManualLapSplit()
-                            }) {
-                                HStack(spacing: 2) {
-                                    Image(systemName: "flag.fill")
-                                    Text("+Lap")
-                                }
-                                .font(.system(size: 11, weight: .heavy, design: .rounded))
-                                .foregroundColor(.black)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 8)
-                                .background(Capsule().fill(CockpitTheme.neonCyan))
-                            }
-                        }
-                        
-                        Button(action: onStartOrEndRide) {
                             HStack(spacing: 3) {
-                                Image(systemName: "flag.checkered")
-                                Text("Finish")
+                                Image(systemName: "flag.fill")
+                                Text("+Lap")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
-                            .font(.system(size: 11, weight: .heavy, design: .rounded))
-                            .foregroundColor(.white)
+                            .font(.system(size: 12, weight: .heavy, design: .rounded))
+                            .foregroundColor(.black)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
-                            .background(Capsule().fill(CockpitTheme.neonCoral))
+                            .background(Capsule().fill(CockpitTheme.neonCyan))
                         }
+                    }
+                    
+                    Button(action: onStartOrEndRide) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flag.checkered")
+                            Text("Finish")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .font(.system(size: 12, weight: .heavy, design: .rounded))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(CockpitTheme.neonCoral))
                     }
                 }
                 
-                Spacer(minLength: 2)
+                Spacer(minLength: 4)
                 
-                // 1-Tap Replay Last Partner Voice Message ("What did you say?")
+                // 1-Tap Replay Last Partner Voice Message
                 if audioManager.hasLastPartnerMessageToReplay {
                     Button(action: {
                         audioManager.replayLastPartnerVoiceMessage()
@@ -1140,6 +1583,8 @@ private struct IsolatedBottomIntercomDeck: View {
                         HStack(spacing: 3) {
                             Image(systemName: "gobackward")
                             Text("Replay")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .font(.system(size: 11, weight: .bold, design: .rounded))
                         .foregroundColor(.black)
@@ -1149,42 +1594,23 @@ private struct IsolatedBottomIntercomDeck: View {
                     }
                 }
                 
-                // Headset / Audio Route Pill
-                Button(action: onOpenPairing) {
-                    HStack(spacing: 4) {
-                        Image(systemName: audioManager.isHeadsetConnected ? "airpodspro" : "speaker.wave.2.fill")
-                            .foregroundColor(audioManager.isHeadsetConnected ? CockpitTheme.neonGreen : CockpitTheme.neonCyan)
-                        Text(audioManager.audioRouteDescription)
-                            .lineLimit(1)
-                    }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.white.opacity(0.9))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(Color.white.opacity(0.1)))
-                }
-                
-                // Mute / Unmute Button (Visible when in Live Call mode)
+                // Compact Circular Mute Button (Visible when Live Call is ON)
                 if audioManager.isOpenMicEnabled {
                     Button(action: {
                         audioManager.toggleCallMute()
                     }) {
-                        HStack(spacing: 3) {
-                            Image(systemName: audioManager.isMuted ? "mic.slash.fill" : "mic.fill")
-                            Text(audioManager.isMuted ? "Muted" : "Mute")
-                        }
-                        .font(.system(size: 11, weight: .heavy, design: .rounded))
-                        .foregroundColor(audioManager.isMuted ? .white : .black)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 8)
-                        .background(
-                            Capsule()
-                                .fill(audioManager.isMuted ? CockpitTheme.neonCoral : CockpitTheme.neonAmber)
-                        )
+                        Image(systemName: audioManager.isMuted ? "mic.slash.fill" : "mic.fill")
+                            .font(.system(size: 14, weight: .heavy))
+                            .foregroundColor(audioManager.isMuted ? .white : .black)
+                            .frame(width: 34, height: 34)
+                            .background(
+                                Circle()
+                                    .fill(audioManager.isMuted ? CockpitTheme.neonCoral : CockpitTheme.neonAmber)
+                            )
                     }
                 }
                 
-                // Mode Switcher: PTT Mode vs Live Bike Call Mode
+                // Mode Switcher: PTT Mode vs Live Call
                 Button(action: {
                     let nextMode: IntercomOperatingMode = audioManager.isOpenMicEnabled ? .pushToTalk : .liveBikeCall
                     audioManager.setIntercomOperatingMode(nextMode)
@@ -1192,10 +1618,12 @@ private struct IsolatedBottomIntercomDeck: View {
                     HStack(spacing: 4) {
                         Image(systemName: audioManager.isOpenMicEnabled ? "phone.wave.2.fill" : "walkietalkie.fill")
                         Text(audioManager.isOpenMicEnabled ? "Live Call" : "PTT Mode")
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .font(.system(size: 11, weight: .heavy, design: .rounded))
                     .foregroundColor(audioManager.isOpenMicEnabled ? .black : .white)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 11)
                     .padding(.vertical, 8)
                     .background(
                         Capsule()
@@ -1243,14 +1671,14 @@ private struct IsolatedBottomIntercomDeck: View {
                         let level = CGFloat(audioManager.audioBands[idx])
                         Capsule()
                             .fill(useDarkText ? Color.black : (isTransmitting ? Color.white : CockpitTheme.neonCyan))
-                            .frame(width: 3.5, height: (isTransmitting || isPlayingTestOrIncoming) ? max(8, level * 34) : 10)
+                            .frame(width: 3.5, height: (isTransmitting || isPlayingTestOrIncoming) ? max(8, level * 32) : 10)
                     }
                 }
-                .frame(height: 34)
+                .frame(height: 32)
                 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(pttHeadlineText)
-                        .font(.system(size: 14, weight: .black, design: .rounded))
+                        .font(.system(size: 13, weight: .black, design: .rounded))
                         .foregroundColor(useDarkText ? .black : .white)
                         .lineLimit(1)
                     
@@ -1263,12 +1691,12 @@ private struct IsolatedBottomIntercomDeck: View {
                 Spacer()
                 
                 Image(systemName: isPlayingTestOrIncoming ? "speaker.wave.3.fill" : (audioManager.isOpenMicEnabled ? (audioManager.isMuted ? "mic.slash.circle.fill" : "phone.circle.fill") : "mic.circle.fill"))
-                    .font(.system(size: 25, weight: .bold))
+                    .font(.system(size: 24, weight: .bold))
                     .foregroundColor(useDarkText ? .black : .white)
             }
             .padding(.horizontal, 14)
         }
-        .frame(height: 58)
+        .frame(height: 56)
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -1329,9 +1757,9 @@ private struct IsolatedBottomIntercomDeck: View {
             if audioManager.isMuted {
                 return "Microphone is OFF • You can still hear your partner"
             }
-            return "Speak anytime like a phone call • 0.38s wind squelch • Tap bar to Mute"
+            return "Speak anytime • 0.38s wind squelch • \(audioManager.audioRouteDescription)"
         } else {
-            let headsetHint = settings.headsetButtonPTTEnabled ? " • Or tap Headset Play button" : ""
+            let headsetHint = settings.headsetButtonPTTEnabled ? " • Or tap Headset button" : ""
             return "Mic is OFF until pressed • \(audioManager.audioRouteDescription)\(headsetHint)"
         }
     }
@@ -1506,6 +1934,7 @@ struct SettingsAndGarageSheet: View {
     @ObservedObject var radioManager: MultipeerRadioManager
     @ObservedObject var audioManager: AudioIntercomManager
     @ObservedObject var metricsManager: RideMetricsManager
+    var isEmbeddedInTab: Bool = false
     @Environment(\.dismiss) private var dismiss
     @State private var isEditingHomeAddress = false
     @State private var isEditingWorkAddress = false
@@ -1535,7 +1964,7 @@ struct SettingsAndGarageSheet: View {
                             
                             Button("Route") {
                                 vm.navigateHome()
-                                dismiss()
+                                if !isEmbeddedInTab { dismiss() }
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(CockpitTheme.neonAmber)
@@ -1589,7 +2018,7 @@ struct SettingsAndGarageSheet: View {
                             
                             Button("Route") {
                                 vm.navigateWork()
-                                dismiss()
+                                if !isEmbeddedInTab { dismiss() }
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(CockpitTheme.neonCyan)
@@ -1653,7 +2082,7 @@ struct SettingsAndGarageSheet: View {
                                 
                                 Button("Route") {
                                     vm.selectDestinationAndSync(place)
-                                    dismiss()
+                                    if !isEmbeddedInTab { dismiss() }
                                 }
                                 .font(.system(size: 12, weight: .bold))
                                 .buttonStyle(.bordered)
@@ -1728,9 +2157,13 @@ struct SettingsAndGarageSheet: View {
                     }
                     
                     Button {
-                        dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            vm.isPairingSheetPresented = true
+                        if isEmbeddedInTab {
+                            vm.selectedTab = .partners
+                        } else {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                vm.isPairingSheetPresented = true
+                            }
                         }
                     } label: {
                         Label("Open Partner Scanner & Pairing Hub...", systemImage: "person.2.wave.2.fill")
@@ -1924,9 +2357,13 @@ struct SettingsAndGarageSheet: View {
                     }
                     
                     Button {
-                        dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            vm.isLogbookSheetPresented = true
+                        if isEmbeddedInTab {
+                            vm.selectedTab = .logbook
+                        } else {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                vm.isLogbookSheetPresented = true
+                            }
                         }
                     } label: {
                         Label("View Ride History Logbook (\(metricsManager.rideHistory.count) rides)", systemImage: "clock.arrow.circlepath")
@@ -1940,13 +2377,20 @@ struct SettingsAndGarageSheet: View {
             .navigationTitle("Settings & Garage")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        if !editedBikeName.isEmpty && editedBikeName != vm.radioManager.myRiderName {
-                            vm.radioManager.updateRiderName(editedBikeName)
+                if !isEmbeddedInTab {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") {
+                            if !editedBikeName.isEmpty && editedBikeName != vm.radioManager.myRiderName {
+                                vm.radioManager.updateRiderName(editedBikeName)
+                            }
+                            dismiss()
                         }
-                        dismiss()
                     }
+                }
+            }
+            .onDisappear {
+                if !editedBikeName.isEmpty && editedBikeName != vm.radioManager.myRiderName {
+                    vm.radioManager.updateRiderName(editedBikeName)
                 }
             }
             .onAppear {
@@ -2220,7 +2664,10 @@ struct DestinationSearchSheet: View {
                             Button(action: {
                                 dismiss()
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                                    vm.isSettingsSheetPresented = true
+                                    vm.selectedTab = .settings
+                                    if vm.metricsManager.isRideActive {
+                                        vm.isFullHubExpandedDuringRide = true
+                                    }
                                 }
                             }) {
                                 Label("Set Up Your Home Address...", systemImage: "house.badge.plus")
@@ -2258,7 +2705,10 @@ struct DestinationSearchSheet: View {
                             Button(action: {
                                 dismiss()
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                                    vm.isSettingsSheetPresented = true
+                                    vm.selectedTab = .settings
+                                    if vm.metricsManager.isRideActive {
+                                        vm.isFullHubExpandedDuringRide = true
+                                    }
                                 }
                             }) {
                                 Label("Set Up Your Work Address...", systemImage: "briefcase.fill")
@@ -2305,7 +2755,7 @@ struct DestinationSearchSheet: View {
                             ForEach(vm.navManager.recentSearches) { place in
                                 HStack {
                                     Button {
-                                        vm.selectDestinationAndSync(place)
+                                        vm.selectDestinationAndSync(place, addToPlan: vm.isSearchAddStopMode)
                                         dismiss()
                                     } label: {
                                         HStack {
@@ -2323,12 +2773,12 @@ struct DestinationSearchSheet: View {
                                                 }
                                             }
                                             Spacer()
-                                            Text("Route")
+                                            Text(vm.isSearchAddStopMode ? "+ Stop" : "Preview")
                                                 .font(.system(size: 12, weight: .bold))
                                                 .foregroundColor(.black)
                                                 .padding(.horizontal, 10)
                                                 .padding(.vertical, 5)
-                                                .background(Capsule().fill(CockpitTheme.neonCyan))
+                                                .background(Capsule().fill(vm.isSearchAddStopMode ? CockpitTheme.neonAmber : CockpitTheme.neonCyan))
                                         }
                                     }
                                     .buttonStyle(.plain)
@@ -2355,7 +2805,7 @@ struct DestinationSearchSheet: View {
                         Section("Saved Places & Trailheads") {
                             ForEach(vm.navManager.savedPlaces) { place in
                                 Button {
-                                    vm.selectDestinationAndSync(place)
+                                    vm.selectDestinationAndSync(place, addToPlan: vm.isSearchAddStopMode)
                                     dismiss()
                                 } label: {
                                     HStack {
@@ -2373,12 +2823,12 @@ struct DestinationSearchSheet: View {
                                             }
                                         }
                                         Spacer()
-                                        Text("Route")
+                                        Text(vm.isSearchAddStopMode ? "+ Stop" : "Preview")
                                             .font(.system(size: 12, weight: .bold))
                                             .foregroundColor(.black)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 5)
-                                            .background(Capsule().fill(CockpitTheme.neonCyan))
+                                            .background(Capsule().fill(vm.isSearchAddStopMode ? CockpitTheme.neonAmber : CockpitTheme.neonCyan))
                                     }
                                 }
                             }
@@ -2396,10 +2846,10 @@ struct DestinationSearchSheet: View {
                                         .font(.system(size: 20))
                                         .foregroundColor(CockpitTheme.neonGreen)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("Route directly to \"\(query)\"")
+                                        Text(vm.isSearchAddStopMode ? "Add \"\(query)\" as Stop" : "Preview route to \"\(query)\"")
                                             .font(.system(size: 15, weight: .bold))
                                             .foregroundColor(.primary)
-                                        Text("Finds best match and starts turn-by-turn route immediately")
+                                        Text(vm.isSearchAddStopMode ? "Finds best match and appends it to your ride plan" : "Previews cycling route on map before riding")
                                             .font(.system(size: 11))
                                             .foregroundColor(.secondary)
                                     }
@@ -2419,10 +2869,8 @@ struct DestinationSearchSheet: View {
                         ForEach(vm.navManager.suggestions) { item in
                             HStack(spacing: 8) {
                                 Button(action: {
-                                    vm.navManager.selectSuggestion(item, from: vm.locationManager.effectiveCoordinate, addToPlan: false) { dest in
-                                        vm.frameDestination(dest)
-                                        vm.shareCurrentRidePlanWithPartner()
-                                        vm.showToast("Routing to \(dest.name)")
+                                    vm.navManager.resolveSuggestionToDestination(item) { dest in
+                                        vm.previewRouteToDestination(dest, addToPlan: vm.isSearchAddStopMode)
                                     }
                                     dismiss()
                                 }) {
@@ -2444,32 +2892,33 @@ struct DestinationSearchSheet: View {
                                         
                                         Spacer()
                                         
-                                        Text("Route")
+                                        Text(vm.isSearchAddStopMode ? "+ Stop" : "Preview")
                                             .font(.system(size: 12, weight: .bold, design: .rounded))
                                             .foregroundColor(.black)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 5)
-                                            .background(Capsule().fill(CockpitTheme.neonCyan))
+                                            .background(Capsule().fill(vm.isSearchAddStopMode ? CockpitTheme.neonAmber : CockpitTheme.neonCyan))
                                     }
                                 }
                                 .buttonStyle(.plain)
                                 
-                                // Add as Multi-Stop Waypoint Button
-                                Button {
-                                    vm.navManager.selectSuggestion(item, from: vm.locationManager.effectiveCoordinate, addToPlan: true) { dest in
-                                        vm.frameDestination(dest)
-                                        vm.shareCurrentRidePlanWithPartner()
-                                        vm.showToast("Added Stop #\(vm.navManager.ridePlanStops.count): \(dest.name)")
+                                if !vm.isSearchAddStopMode {
+                                    // Add as Multi-Stop Waypoint Button
+                                    Button {
+                                        vm.navManager.resolveSuggestionToDestination(item) { dest in
+                                            vm.previewRouteToDestination(dest, addToPlan: true)
+                                        }
+                                        dismiss()
+                                    } label: {
+                                        Text("+Stop")
+                                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                                            .foregroundColor(CockpitTheme.neonAmber)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 5)
+                                            .background(Capsule().stroke(CockpitTheme.neonAmber, lineWidth: 1))
                                     }
-                                } label: {
-                                    Text("+Stop")
-                                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                                        .foregroundColor(CockpitTheme.neonAmber)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 5)
-                                        .background(Capsule().stroke(CockpitTheme.neonAmber, lineWidth: 1))
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                                 
                                 // Quick Save to Favorites button
                                 Button {
@@ -2489,7 +2938,7 @@ struct DestinationSearchSheet: View {
                     }
                 }
             }
-            .navigationTitle("Navigation & Places")
+            .navigationTitle(vm.isSearchAddStopMode ? "Add Stop to Ride" : "Where To?")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -2498,6 +2947,9 @@ struct DestinationSearchSheet: View {
             }
             .onAppear {
                 isInputFocused = true
+            }
+            .onDisappear {
+                vm.isSearchAddStopMode = false
             }
         }
     }
@@ -2508,7 +2960,7 @@ struct DestinationSearchSheet: View {
             near: vm.locationManager.effectiveCoordinate,
             autoSelectFirst: autoSelectFirst
         ) { dest in
-            vm.selectDestinationAndSync(dest)
+            vm.previewRouteToDestination(dest, addToPlan: vm.isSearchAddStopMode)
             dismiss()
         }
     }
@@ -2519,6 +2971,7 @@ struct PairingAndAudioSheet: View {
     @ObservedObject var vm: BikeSyncViewModel
     @ObservedObject var radioManager: MultipeerRadioManager
     @ObservedObject var audioManager: AudioIntercomManager
+    var isEmbeddedInTab: Bool = false
     @Environment(\.dismiss) private var dismiss
     @State private var editedName: String = ""
     
@@ -2566,7 +3019,7 @@ struct PairingAndAudioSheet: View {
                     if radioManager.isPaired {
                         Button {
                             vm.calibrateSideBySideZeroDistance()
-                            dismiss()
+                            if isEmbeddedInTab { vm.selectedTab = .map } else { dismiss() }
                         } label: {
                             Label("Calibrate Side-by-Side Distance (Zero Out GPS Drift)", systemImage: "scope")
                                 .font(.system(size: 14, weight: .bold))
@@ -2575,7 +3028,7 @@ struct PairingAndAudioSheet: View {
                         
                         Button {
                             vm.frameBothRidersOnMap()
-                            dismiss()
+                            if isEmbeddedInTab { vm.selectedTab = .map } else { dismiss() }
                         } label: {
                             Label("Zoom Map to Frame Both Bikes", systemImage: "arrow.up.left.and.down.right.magnifyingglass")
                                 .font(.system(size: 14, weight: .semibold))
@@ -2590,7 +3043,7 @@ struct PairingAndAudioSheet: View {
                         ForEach(QuickAlertPing.allCases) { ping in
                             Button {
                                 vm.sendQuickPingToPartner(ping)
-                                dismiss()
+                                if isEmbeddedInTab { vm.selectedTab = .map } else { dismiss() }
                             } label: {
                                 Label(ping.rawValue, systemImage: ping.icon)
                                     .font(.system(size: 14, weight: .semibold))
@@ -2740,7 +3193,7 @@ struct PairingAndAudioSheet: View {
                     if !radioManager.isVirtualPartnerActive {
                         Button(action: {
                             radioManager.startVirtualPartner(around: vm.locationManager.effectiveCoordinate)
-                            dismiss()
+                            if isEmbeddedInTab { vm.selectedTab = .map } else { dismiss() }
                         }) {
                             HStack {
                                 Image(systemName: "person.wave.2.fill")
@@ -2790,22 +3243,29 @@ struct PairingAndAudioSheet: View {
             .navigationTitle("Partners & Intercom")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        if !editedName.isEmpty && editedName != radioManager.myRiderName {
-                            radioManager.updateRiderName(editedName)
+                if !isEmbeddedInTab {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") {
+                            if !editedName.isEmpty && editedName != radioManager.myRiderName {
+                                radioManager.updateRiderName(editedName)
+                            }
+                            dismiss()
                         }
-                        dismiss()
                     }
                 }
             }
             .onAppear {
                 editedName = radioManager.myRiderName
             }
+            .onDisappear {
+                if !editedName.isEmpty && editedName != radioManager.myRiderName {
+                    radioManager.updateRiderName(editedName)
+                }
+            }
             .alert(
                 "Incoming Pairing Request",
                 isPresented: Binding(
-                    get: { radioManager.pendingInvitation != nil },
+                    get: { !isEmbeddedInTab && radioManager.pendingInvitation != nil },
                     set: { _ in }
                 ),
                 presenting: radioManager.pendingInvitation
@@ -2827,6 +3287,7 @@ struct PairingAndAudioSheet: View {
 struct RideLogbookSheet: View {
     @ObservedObject var vm: BikeSyncViewModel
     @ObservedObject var metricsManager: RideMetricsManager
+    var isEmbeddedInTab: Bool = false
     @Environment(\.dismiss) private var dismiss
     
     var body: some View {
@@ -2895,8 +3356,10 @@ struct RideLogbookSheet: View {
             .navigationTitle("Ride History Logbook")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                if !isEmbeddedInTab {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
                 }
             }
         }

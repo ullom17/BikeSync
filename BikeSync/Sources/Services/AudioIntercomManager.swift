@@ -134,10 +134,13 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         updateRouteDescriptionOnMain()
         
-        AVAudioApplication.requestRecordPermission { [weak self] granted in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
-                self.micPermissionGranted = granted
+        let isScreenshotMode = ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--autotest") })
+        if !isScreenshotMode {
+            AVAudioApplication.requestRecordPermission { [weak self] granted in
+                guard let self = self else { return }
+                DispatchQueue.main.async {
+                    self.micPermissionGranted = granted
+                }
             }
         }
     }

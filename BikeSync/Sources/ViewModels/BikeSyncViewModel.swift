@@ -6,6 +6,14 @@ import MapKit
 import Combine
 import UIKit
 
+public enum AppTab: String, CaseIterable, Identifiable {
+    case map = "Map"
+    case partners = "Partners"
+    case logbook = "Logbook"
+    case settings = "Settings"
+    public var id: String { rawValue }
+}
+
 public final class BikeSyncViewModel: ObservableObject {
     public var settings = AppSettingsManager.shared
     public var radioManager = MultipeerRadioManager()
@@ -15,6 +23,16 @@ public final class BikeSyncViewModel: ObservableObject {
     public var navManager = NavigationManager()
     public var weatherManager = WeatherAndDaylightManager()
     public var healthKit = HealthKitService.shared
+    
+    // Navigation Tabs & Mode State Machine
+    @Published public var selectedTab: AppTab = .map
+    @Published public var isRoutePreviewActive: Bool = false
+    @Published public var isFullHubExpandedDuringRide: Bool = false
+    @Published public var isSearchAddStopMode: Bool = false
+    
+    public var isInFocusedRideMode: Bool {
+        metricsManager.isRideActive && !isRoutePreviewActive && !isFullHubExpandedDuringRide
+    }
     
     // Map Camera (Stays in hardware-accelerated .userLocation follow mode by default)
     @Published public var mapPosition: MapCameraPosition = .userLocation(followsHeading: false, fallback: .automatic)
@@ -141,12 +159,14 @@ public final class BikeSyncViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] loc in
                 guard let self = self else { return }
-                if !self.hasSnappedToInitialTrailZoom && loc.horizontalAccuracy > 0 && loc.horizontalAccuracy < 100 {
-                    self.hasSnappedToInitialTrailZoom = true
-                    self.isCameraFollowingUser = true
-                    self.applyTrailZoomCamera(at: loc.coordinate)
-                } else if self.isCameraFollowingUser {
-                    self.applyTrailZoomCamera(at: loc.coordinate)
+                if !self.isRoutePreviewActive {
+                    if !self.hasSnappedToInitialTrailZoom && loc.horizontalAccuracy > 0 && loc.horizontalAccuracy < 100 {
+                        self.hasSnappedToInitialTrailZoom = true
+                        self.isCameraFollowingUser = true
+                        self.applyTrailZoomCamera(at: loc.coordinate)
+                    } else if self.isCameraFollowingUser {
+                        self.applyTrailZoomCamera(at: loc.coordinate)
+                    }
                 }
                 self.audioManager.currentCyclingSpeedMph = self.locationManager.currentSpeedMph
                 self.weatherManager.updateLocationAndHeading(
@@ -162,11 +182,21 @@ public final class BikeSyncViewModel: ObservableObject {
             }
             .store(in: &cancellables)
         
+        navManager.$routeCoordinates
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] coords in
+                guard let self = self else { return }
+                if self.isRoutePreviewActive && coords.count >= 2 {
+                    self.frameCoordinatesOnMap(coords)
+                }
+            }
+            .store(in: &cancellables)
+        
         locationManager.$currentHeadingDegrees
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self = self else { return }
-                if self.settings.followHeadingMode && self.isCameraFollowingUser {
+                if self.settings.followHeadingMode && self.isCameraFollowingUser && !self.isRoutePreviewActive {
                     self.applyTrailZoomCamera()
                 }
                 self.recalculatePartnerDisplay()
@@ -342,6 +372,8 @@ public final class BikeSyncViewModel: ObservableObject {
     
     // MARK: - Ride Controls
     public func startOrEndRide() {
+        isFullHubExpandedDuringRide = false
+        isRoutePreviewActive = false
         if metricsManager.isRideActive {
             let miles = metricsManager.totalDistanceMiles
             let cals = metricsManager.activeCalories
@@ -349,6 +381,7 @@ public final class BikeSyncViewModel: ObservableObject {
             healthKit.endCyclingWorkout(totalDistanceMiles: miles, estimatedCalories: cals)
             showToast("Ride Saved to Logbook • \(String(format: "%.2f mi", miles))")
         } else {
+            selectedTab = .map
             navManager.clearBreadcrumbs()
             metricsManager.startRide()
             healthKit.startCyclingWorkout()
@@ -423,18 +456,102 @@ public final class BikeSyncViewModel: ObservableObject {
         showToast("Map Style: \(settings.mapStyle.rawValue)")
     }
     
+    public func frameCoordinatesOnMap(_ coords: [CLLocationCoordinate2D]) {
+        guard !coords.isEmpty else { return }
+        var allCoords = coords
+        if let userCoord = locationManager.userLocation?.coordinate {
+            allCoords.append(userCoord)
+        }
+        guard let first = allCoords.first else { return }
+        var minLat = first.latitude
+        var maxLat = first.latitude
+        var minLon = first.longitude
+        var maxLon = first.longitude
+        for c in allCoords {
+            minLat = min(minLat, c.latitude)
+            maxLat = max(maxLat, c.latitude)
+            minLon = min(minLon, c.longitude)
+            maxLon = max(maxLon, c.longitude)
+        }
+        let spanLat = min(10.0, max(0.008, (maxLat - minLat) * 1.75))
+        let spanLon = min(10.0, max(0.008, (maxLon - minLon) * 1.55))
+        let centerLat = ((minLat + maxLat) / 2.0) - (spanLat * 0.14)
+        let centerLon = (minLon + maxLon) / 2.0
+        isCameraFollowingUser = false
+        mapPosition = .region(
+            MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
+                span: MKCoordinateSpan(latitudeDelta: spanLat, longitudeDelta: spanLon)
+            )
+        )
+    }
+    
+    public func previewRouteToDestination(_ dest: NavDestination, addToPlan: Bool = false) {
+        let start = locationManager.effectiveCoordinate
+        selectedTab = .map
+        isFullHubExpandedDuringRide = false
+        isDropPinModeActive = false
+        
+        if addToPlan && metricsManager.isRideActive && !isRoutePreviewActive {
+            navManager.addStopToRidePlan(dest, from: start)
+            shareCurrentRidePlanWithPartner()
+            showToast("Added Stop #\(navManager.ridePlanStops.count): \(dest.name)")
+            return
+        }
+        
+        if addToPlan {
+            navManager.addStopToRidePlan(dest, from: start)
+        } else {
+            navManager.setDestination(dest, from: start)
+        }
+        isCameraFollowingUser = false
+        isRoutePreviewActive = true
+        frameDestination(dest)
+    }
+    
+    public func confirmRoutePreviewAndRide() {
+        isRoutePreviewActive = false
+        isFullHubExpandedDuringRide = false
+        selectedTab = .map
+        shareCurrentRidePlanWithPartner()
+        if !metricsManager.isRideActive {
+            navManager.clearBreadcrumbs()
+            metricsManager.startRide()
+            healthKit.startCyclingWorkout()
+        }
+        recenterOnUser()
+        showToast("Let's Ride! Navigation Active")
+    }
+    
+    public func cancelRoutePreview() {
+        isRoutePreviewActive = false
+        if !metricsManager.isRideActive {
+            navManager.clearDestination()
+        }
+        recenterOnUser()
+    }
+    
+    public func openAddStopSearch() {
+        isSearchAddStopMode = true
+        isSearchSheetPresented = true
+    }
+    
+    public func openGeneralSearch() {
+        isSearchAddStopMode = false
+        isSearchSheetPresented = true
+    }
+    
+    public func toggleFullHubDuringRide(_ expanded: Bool) {
+        isFullHubExpandedDuringRide = expanded
+        if !expanded {
+            selectedTab = .map
+            recenterOnUser()
+        }
+    }
+    
     public func frameDestination(_ destination: NavDestination) {
         let start = locationManager.effectiveCoordinate
-        let centerLat = (start.latitude + destination.latitude) / 2.0
-        let centerLon = (start.longitude + destination.longitude) / 2.0
-        let spanLat = max(0.012, abs(start.latitude - destination.latitude) * 1.55)
-        let spanLon = max(0.012, abs(start.longitude - destination.longitude) * 1.55)
-        
-        let region = MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
-            span: MKCoordinateSpan(latitudeDelta: min(10.0, spanLat), longitudeDelta: min(10.0, spanLon))
-        )
-        mapPosition = .region(region)
+        frameCoordinatesOnMap([start, destination.coordinate])
     }
     
     public func setHomeBaseAsCurrentLocation() {
@@ -450,28 +567,24 @@ public final class BikeSyncViewModel: ObservableObject {
     }
     
     public func navigateHome() {
-        let start = locationManager.effectiveCoordinate
-        if navManager.homeBase != nil {
-            navManager.navigateToHome(from: start) { [weak self] _ in
-                self?.recenterOnUser()
-                self?.shareCurrentRidePlanWithPartner()
-                self?.showToast("Routing to Home")
-            }
+        if let home = navManager.homeBase {
+            previewRouteToDestination(home, addToPlan: false)
         } else {
-            isSettingsSheetPresented = true
+            selectedTab = .settings
+            if metricsManager.isRideActive {
+                isFullHubExpandedDuringRide = true
+            }
         }
     }
     
     public func navigateWork() {
-        let start = locationManager.effectiveCoordinate
-        if navManager.workBase != nil {
-            navManager.navigateToWork(from: start) { [weak self] _ in
-                self?.recenterOnUser()
-                self?.shareCurrentRidePlanWithPartner()
-                self?.showToast("Routing to Work")
-            }
+        if let work = navManager.workBase {
+            previewRouteToDestination(work, addToPlan: false)
         } else {
-            isSettingsSheetPresented = true
+            selectedTab = .settings
+            if metricsManager.isRideActive {
+                isFullHubExpandedDuringRide = true
+            }
         }
     }
     
@@ -479,24 +592,25 @@ public final class BikeSyncViewModel: ObservableObject {
         guard isDropPinModeActive else { return }
         isDropPinModeActive = false
         let start = locationManager.effectiveCoordinate
-        let addAsStop = !navManager.ridePlanStops.isEmpty
+        let addAsStop = metricsManager.isRideActive && !navManager.ridePlanStops.isEmpty
         navManager.dropPin(at: coordinate, from: start, addToPlan: addAsStop) { [weak self] _ in
-            self?.shareCurrentRidePlanWithPartner()
+            if addAsStop {
+                self?.shareCurrentRidePlanWithPartner()
+            }
         }
-        showToast(addAsStop ? "Added Pin as Stop #\(navManager.ridePlanStops.count + 1)" : "Dropped Pin • Calculating Route")
+        if addAsStop {
+            showToast("Added Pin as Stop #\(navManager.ridePlanStops.count + 1)")
+        } else {
+            isCameraFollowingUser = false
+            isRoutePreviewActive = true
+            selectedTab = .map
+            frameCoordinatesOnMap([start, coordinate])
+            showToast("Previewing Route to Dropped Pin")
+        }
     }
     
     public func selectDestinationAndSync(_ dest: NavDestination, addToPlan: Bool = false) {
-        let start = locationManager.effectiveCoordinate
-        if addToPlan {
-            navManager.addStopToRidePlan(dest, from: start)
-            showToast("Added Stop #\(navManager.ridePlanStops.count): \(dest.name)")
-        } else {
-            navManager.setDestination(dest, from: start)
-            showToast("Routing to \(dest.name)")
-        }
-        recenterOnUser()
-        shareCurrentRidePlanWithPartner()
+        previewRouteToDestination(dest, addToPlan: addToPlan)
     }
     
     public func advanceToNextRidePlanStop() {

@@ -55,30 +55,47 @@ public final class AutomatedSelfTestHarness {
             vm.navManager.recordRecentSearch(NavDestination(name: "Cherry Creek Bike Path", subtitle: "Denver Trail System", latitude: 39.7300, longitude: -104.9850))
             vm.navManager.recordRecentSearch(NavDestination(name: "Confluence Park", subtitle: "2250 15th St, Denver", latitude: 39.7545, longitude: -105.0070))
             
-            // Start a ride and feed elevation points so the sparkline chart & computer strip are active
-            vm.metricsManager.startRide()
-            for i in 1...12 {
-                let c = CLLocationCoordinate2D(latitude: baseCoord.latitude + Double(i) * 0.0003, longitude: baseCoord.longitude + Double(i) * 0.0003)
-                let loc = CLLocation(
-                    coordinate: c,
-                    altitude: 1605.0 + Double(i) * 1.8,
-                    horizontalAccuracy: 4.0,
-                    verticalAccuracy: 3.0,
-                    course: 45.0,
-                    speed: 6.8,
-                    timestamp: Date().addingTimeInterval(Double(i) * 4.0)
-                )
-                vm.metricsManager.processLocationUpdate(loc)
-            }
-            
             switch screen {
-            case "dashboard":
+            case "explore":
+                vm.selectedTab = .map
+                vm.isRoutePreviewActive = false
+                vm.isFullHubExpandedDuringRide = false
+            case "route-preview":
+                let previewDest = NavDestination(
+                    name: "Cherry Creek Trailhead",
+                    subtitle: "Confluence Park Bike Path • Denver, CO",
+                    latitude: 39.7545,
+                    longitude: -105.0070
+                )
+                vm.previewRouteToDestination(previewDest, addToPlan: false)
+            case "active-ride", "dashboard":
+                vm.metricsManager.startRide()
+                for i in 1...12 {
+                    let c = CLLocationCoordinate2D(latitude: baseCoord.latitude + Double(i) * 0.0003, longitude: baseCoord.longitude + Double(i) * 0.0003)
+                    let loc = CLLocation(
+                        coordinate: c,
+                        altitude: 1605.0 + Double(i) * 1.8,
+                        horizontalAccuracy: 4.0,
+                        verticalAccuracy: 3.0,
+                        course: 45.0,
+                        speed: 6.4,
+                        timestamp: Date().addingTimeInterval(Double(i) * 6.0)
+                    )
+                    vm.metricsManager.processLocationUpdate(loc)
+                }
+                vm.metricsManager.syncElapsedForTest(seconds: 75)
                 vm.radioManager.startVirtualPartner(around: baseCoord)
                 if let p = vm.radioManager.partnerTelemetry {
                     vm.locationManager.calibrateSideBySideOffset(with: p)
                     vm.recalculatePartnerDisplay()
                 }
+                vm.navManager.setDestination(
+                    NavDestination(name: "Cherry Creek Trail", subtitle: "Denver Bikeway", latitude: 39.7545, longitude: -105.0070),
+                    from: baseCoord
+                )
                 vm.audioManager.setIntercomOperatingMode(.liveBikeCall)
+                vm.isRoutePreviewActive = false
+                vm.isFullHubExpandedDuringRide = false
             case "pairing-alert":
                 let fakePeer = MCPeerID(displayName: "Sarah (9F2)")
                 vm.radioManager.pendingInvitation = PendingInvitation(
@@ -89,7 +106,7 @@ public final class AutomatedSelfTestHarness {
             case "search":
                 vm.isSearchSheetPresented = true
             case "settings":
-                vm.isSettingsSheetPresented = true
+                vm.selectedTab = .settings
             default:
                 break
             }
@@ -242,8 +259,27 @@ public final class AutomatedSelfTestHarness {
                         detail: "MissingPrivacyKeys=\(missingKeys.isEmpty ? "None" : missingKeys.joined(separator: ",")), BonjourService='_\(MultipeerRadioManager.serviceType)._tcp' (\(hasBonjour))"
                     )
                     
+                    // 8. Verify Clean UI Mode State Machine (Explore -> Route Preview -> Let's Ride -> Active Ride -> Hub Return)
+                    let initialExploreOk = (vm.selectedTab == .map && !vm.isRoutePreviewActive && !vm.isInFocusedRideMode)
+                    vm.previewRouteToDestination(testDest)
+                    let previewOk = (vm.isRoutePreviewActive && !vm.isInFocusedRideMode)
+                    vm.confirmRoutePreviewAndRide()
+                    let focusedRideOk = (!vm.isRoutePreviewActive && vm.isInFocusedRideMode && vm.metricsManager.isRideActive)
+                    vm.toggleFullHubDuringRide(true)
+                    let hubExpandedOk = (!vm.isInFocusedRideMode && vm.isFullHubExpandedDuringRide && vm.metricsManager.isRideActive)
+                    vm.toggleFullHubDuringRide(false)
+                    let returnedToRideOk = vm.isInFocusedRideMode
+                    vm.metricsManager.stopRide()
+                    vm.clearDestinationAndSync()
+                    let uiModesPassed = initialExploreOk && previewOk && focusedRideOk && hubExpandedOk && returnedToRideOk
+                    record(
+                        "8. Clean UI Modes (Explore -> Route Preview -> Let's Ride -> Active Ride -> Hub Return)",
+                        passed: uiModesPassed,
+                        detail: "Explore=\(initialExploreOk), Preview=\(previewOk), ActiveRide=\(focusedRideOk), HubReturn=\(hubExpandedOk), BackToRide=\(returnedToRideOk)"
+                    )
+                    
                     logLines.append("--------------------------------------------------")
-                    logLines.append(failureCount == 0 ? "OVERALL RESULT: ALL 7 FUNCTIONAL SUITES PASSED (0 FAILURES)" : "OVERALL RESULT: FAILED (\(failureCount) FAILURES)")
+                    logLines.append(failureCount == 0 ? "OVERALL RESULT: ALL 8 FUNCTIONAL SUITES PASSED (0 FAILURES)" : "OVERALL RESULT: FAILED (\(failureCount) FAILURES)")
                     
                     let fullReport = logLines.joined(separator: "\n")
                     try? fullReport.write(toFile: reportPath, atomically: true, encoding: .utf8)

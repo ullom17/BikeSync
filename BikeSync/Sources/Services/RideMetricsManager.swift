@@ -296,12 +296,25 @@ public final class RideMetricsManager: ObservableObject {
         
         if !isAutoPaused {
             movingSeconds += 1
-            if movingSeconds > 0 && totalDistanceMiles > 0 {
-                averageSpeedMph = (totalDistanceMiles / Double(movingSeconds)) * 3600.0
+            if movingSeconds >= 3 && totalDistanceMiles > 0 {
+                let rawAvg = (totalDistanceMiles / Double(movingSeconds)) * 3600.0
+                averageSpeedMph = maxSpeedMph > 0.5 ? min(rawAvg, maxSpeedMph) : min(rawAvg, 45.0)
             }
             let weightFactor = max(0.6, AppSettingsManager.shared.riderWeightLbs / 175.0)
             activeCalories = ((totalDistanceMiles * 38.0) + (Double(movingSeconds) * 0.08)) * weightFactor
         }
+    }
+
+    public func syncElapsedForTest(seconds: Int) {
+        guard seconds > 0 else { return }
+        elapsedSeconds = seconds
+        movingSeconds = seconds
+        if totalDistanceMiles > 0 {
+            let rawAvg = (totalDistanceMiles / Double(movingSeconds)) * 3600.0
+            averageSpeedMph = maxSpeedMph > 0.5 ? min(rawAvg, maxSpeedMph) : min(rawAvg, 45.0)
+        }
+        let weightFactor = max(0.6, AppSettingsManager.shared.riderWeightLbs / 175.0)
+        activeCalories = ((totalDistanceMiles * 38.0) + (Double(movingSeconds) * 0.08)) * weightFactor
     }
     
     public func processLocationUpdate(_ location: CLLocation) {

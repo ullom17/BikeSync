@@ -63,6 +63,7 @@ jobs:
           SIM_APP="build-sim/Build/Products/Debug-iphonesimulator/BikeSync.app"
           xcrun simctl install "$SIM_UDID" "$SIM_APP"
           xcrun simctl privacy "$SIM_UDID" grant all com.bikesync.app || true
+          xcrun simctl privacy "$SIM_UDID" grant microphone com.bikesync.app || true
           xcrun simctl location "$SIM_UDID" set 39.7392,-104.9903 || true
 
           mkdir -p sim-verification
@@ -88,13 +89,13 @@ jobs:
           echo ""
           cp "$REPORT_PATH" sim-verification/autotest-report.txt
 
-          if ! grep -q "ALL 7 FUNCTIONAL SUITES PASSED" "$REPORT_PATH"; then
+          if ! grep -q "ALL 8 FUNCTIONAL SUITES PASSED" "$REPORT_PATH"; then
             echo "ERROR: One or more functional verification checks failed in the iOS Simulator!"
             exit 1
           fi
 
           # Capture live iPhone Simulator UI screenshots across all 4 core screens
-          for SCREEN in dashboard pairing-alert search settings; do
+          for SCREEN in explore route-preview active-ride settings; do
             xcrun simctl terminate "$SIM_UDID" com.bikesync.app || true
             sleep 1
             xcrun simctl launch "$SIM_UDID" com.bikesync.app "--autotest-screen=$SCREEN"
