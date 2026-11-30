@@ -94,15 +94,19 @@ public final class BikeSyncViewModel: ObservableObject {
     }
     
     private func broadcastCurrentTelemetry() {
-        guard let loc = locationManager.userLocation else { return }
+        guard radioManager.connectionState == .connected, !radioManager.isVirtualPartnerActive else { return }
+        let coord = locationManager.effectiveCoordinate
+        let accuracy = max(1.0, locationManager.userLocation?.horizontalAccuracy ?? 10.0)
+        let alt = locationManager.userLocation?.altitude ?? 0.0
+        
         UIDevice.current.isBatteryMonitoringEnabled = true
         let battery = max(0.0, UIDevice.current.batteryLevel)
         
         let state = PartnerState(
             riderName: radioManager.myRiderName,
-            coordinate: loc.coordinate,
-            horizontalAccuracyMeters: max(1.0, loc.horizontalAccuracy),
-            altitude: loc.altitude,
+            coordinate: coord,
+            horizontalAccuracyMeters: accuracy,
+            altitude: alt,
             speedMph: locationManager.currentSpeedMph,
             course: locationManager.currentHeadingDegrees,
             isTalking: audioManager.isActivelyTransmitting,
@@ -156,7 +160,10 @@ public final class BikeSyncViewModel: ObservableObject {
             isPartnerExceedingDistanceAlert = false
             displayedPartnerCoordinate = nil
             let count = radioManager.discoveredRiders.count
-            if state == .connecting {
+            if radioManager.isPaired {
+                distanceStringToPartner = "Paired ✅"
+                partnerRelativePosition = "\(radioManager.connectedPartnerName ?? "Partner") • Syncing GPS"
+            } else if state == .connecting {
                 distanceStringToPartner = "Linking..."
                 partnerRelativePosition = radioManager.connectedPartnerName ?? "Connecting"
             } else if count > 0 {
@@ -416,6 +423,12 @@ extension BikeSyncViewModel: MultipeerRadioDelegate {
         if state == .connected, let name = peerName {
             locationManager.resetDGPSCalibration()
             locationManager.setBLEProximityRangingActive(!manager.isVirtualPartnerActive)
+            if !manager.isVirtualPartnerActive {
+                // Disable local voice echo automatically when paired with a real partner so your own voice doesn't echo back during live intercom calls
+                audioManager.isLoopbackTestEnabled = false
+                broadcastCurrentTelemetry()
+            }
+            recalculatePartnerDisplay()
             showToast("Paired with \(name) ✅")
             if !navManager.ridePlanStops.isEmpty || navManager.currentDestination != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -425,6 +438,7 @@ extension BikeSyncViewModel: MultipeerRadioDelegate {
         } else if state == .notConnected {
             locationManager.setBLEProximityRangingActive(false)
             locationManager.resetDGPSCalibration()
+            recalculatePartnerDisplay()
             if let name = peerName {
                 showToast("\(name) Disconnected")
             }

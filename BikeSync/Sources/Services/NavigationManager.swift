@@ -383,10 +383,11 @@ public final class NavigationManager: NSObject, ObservableObject {
             return
         }
         
+        let miles = directMeters * 0.000621371
+        remainingDistanceMiles = miles
+        estimatedTimeMinutes = max(1, (miles / 12.0) * 60.0)
+        
         if routeSteps.isEmpty {
-            let miles = directMeters * 0.000621371
-            remainingDistanceMiles = miles
-            estimatedTimeMinutes = max(1, (miles / 12.0) * 60.0)
             return
         }
         

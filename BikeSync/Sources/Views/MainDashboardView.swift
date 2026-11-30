@@ -199,14 +199,22 @@ public struct MainDashboardView: View {
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $vm.isSettingsSheetPresented) {
-            SettingsAndGarageSheet(vm: vm)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+            SettingsAndGarageSheet(
+                vm: vm,
+                radioManager: vm.radioManager,
+                audioManager: vm.audioManager,
+                metricsManager: vm.metricsManager
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $vm.isLogbookSheetPresented) {
-            RideLogbookSheet(vm: vm)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+            RideLogbookSheet(
+                vm: vm,
+                metricsManager: vm.metricsManager
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $vm.isRouteStepsSheetPresented) {
             RouteStepsListSheet(vm: vm)
@@ -1426,6 +1434,9 @@ struct PartnerMapMarker: View {
 // MARK: - ⚙️ SETTINGS, HOME ADDRESS & MAINTENANCE GARAGE SHEET
 struct SettingsAndGarageSheet: View {
     @ObservedObject var vm: BikeSyncViewModel
+    @ObservedObject var radioManager: MultipeerRadioManager
+    @ObservedObject var audioManager: AudioIntercomManager
+    @ObservedObject var metricsManager: RideMetricsManager
     @Environment(\.dismiss) private var dismiss
     @State private var isEditingHomeAddress = false
     @State private var isAddingFavoritePlace = false
@@ -1567,8 +1578,8 @@ struct SettingsAndGarageSheet: View {
                         Text("1,000 ft apart").tag(1000.0)
                     }
                     
-                    if !vm.radioManager.savedPartners.isEmpty {
-                        ForEach(vm.radioManager.savedPartners) { partner in
+                    if !radioManager.savedPartners.isEmpty {
+                        ForEach(radioManager.savedPartners) { partner in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(partner.displayName)
@@ -1579,12 +1590,12 @@ struct SettingsAndGarageSheet: View {
                                 }
                                 Spacer()
                                 Button(partner.autoReconnect ? "Auto" : "Manual") {
-                                    vm.radioManager.toggleAutoReconnect(for: partner)
+                                    radioManager.toggleAutoReconnect(for: partner)
                                 }
                                 .buttonStyle(.bordered)
                                 
                                 Button(role: .destructive) {
-                                    vm.radioManager.removeSavedPartner(partner)
+                                    radioManager.removeSavedPartner(partner)
                                 } label: {
                                     Image(systemName: "trash")
                                         .foregroundColor(.red)
@@ -1654,7 +1665,7 @@ struct SettingsAndGarageSheet: View {
                     
                     Toggle("Spoken Voice Alerts", isOn: $vm.settings.voicePromptsEnabled)
                     Toggle("Walkie-Talkie PTT Chirp Tone", isOn: $vm.settings.walkieChirpEnabled)
-                    Toggle("Mic Loopback Test (Hear Yourself)", isOn: $vm.audioManager.isLoopbackTestEnabled)
+                    Toggle("Mic Loopback Test (Hear Yourself)", isOn: $audioManager.isLoopbackTestEnabled)
                 } header: {
                     Text("Audio, Headsets & Wind Squelch")
                 }
@@ -1687,7 +1698,7 @@ struct SettingsAndGarageSheet: View {
                             vm.isLogbookSheetPresented = true
                         }
                     } label: {
-                        Label("View Ride History Logbook (\(vm.metricsManager.rideHistory.count) rides)", systemImage: "clock.arrow.circlepath")
+                        Label("View Ride History Logbook (\(metricsManager.rideHistory.count) rides)", systemImage: "clock.arrow.circlepath")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(CockpitTheme.neonCyan)
                     }
@@ -2447,6 +2458,7 @@ struct PairingAndAudioSheet: View {
 // MARK: - 🕒 RIDE HISTORY LOGBOOK SHEET
 struct RideLogbookSheet: View {
     @ObservedObject var vm: BikeSyncViewModel
+    @ObservedObject var metricsManager: RideMetricsManager
     @Environment(\.dismiss) private var dismiss
     
     var body: some View {
@@ -2455,17 +2467,17 @@ struct RideLogbookSheet: View {
                 // Lifetime Stats Header
                 Section("Lifetime Totals") {
                     HStack(spacing: 12) {
-                        lifetimeStat(label: "RIDES", value: "\(vm.metricsManager.rideHistory.count)")
-                        lifetimeStat(label: "MILES", value: String(format: "%.1f", vm.metricsManager.lifetimeMiles))
-                        lifetimeStat(label: "CLIMB", value: String(format: "%.0f ft", vm.metricsManager.lifetimeElevationFeet))
-                        lifetimeStat(label: "ENERGY", value: String(format: "%.0f kcal", vm.metricsManager.lifetimeCalories))
+                        lifetimeStat(label: "RIDES", value: "\(metricsManager.rideHistory.count)")
+                        lifetimeStat(label: "MILES", value: String(format: "%.1f", metricsManager.lifetimeMiles))
+                        lifetimeStat(label: "CLIMB", value: String(format: "%.0f ft", metricsManager.lifetimeElevationFeet))
+                        lifetimeStat(label: "ENERGY", value: String(format: "%.0f kcal", metricsManager.lifetimeCalories))
                     }
                     .padding(.vertical, 6)
                 }
                 
                 // Past Rides Log
                 Section("Past Rides") {
-                    if vm.metricsManager.rideHistory.isEmpty {
+                    if metricsManager.rideHistory.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "bicycle")
                                 .font(.system(size: 30))
@@ -2480,7 +2492,7 @@ struct RideLogbookSheet: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 20)
                     } else {
-                        ForEach(vm.metricsManager.rideHistory) { ride in
+                        ForEach(metricsManager.rideHistory) { ride in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text(ride.date.formatted(date: .abbreviated, time: .shortened))
@@ -2502,7 +2514,7 @@ struct RideLogbookSheet: View {
                             .padding(.vertical, 4)
                         }
                         .onDelete { offsets in
-                            vm.metricsManager.deleteRides(at: offsets)
+                            metricsManager.deleteRides(at: offsets)
                         }
                     }
                 }

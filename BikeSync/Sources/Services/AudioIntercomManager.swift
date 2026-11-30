@@ -183,14 +183,11 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             logger.error("AVAudioSession playAndRecord switch error: \(error.localizedDescription)")
         }
         
-        // Ensure playback engine stays running after category switch
-        if let pbEngine = playbackEngine, !pbEngine.isRunning {
-            try? pbEngine.start()
-            playerNode?.play()
-        } else if !isPlaybackReady {
-            isMicHardwareActive = true
-            ensurePlaybackEngineOnQueue()
-        }
+        // Rebuild playbackEngine after category switch so outputNode hardware sample rate is always 100% matched
+        playbackEngine?.stop()
+        isPlaybackReady = false
+        isMicHardwareActive = true
+        ensurePlaybackEngineOnQueue()
         
         let capEngine = AVAudioEngine()
         let inputNode = capEngine.inputNode
@@ -242,18 +239,10 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             logger.error("AVAudioSession restore to playback error: \(error.localizedDescription)")
         }
         
-        // Ensure playback engine continues smoothly for chirps / incoming partner audio
-        if let pbEngine = playbackEngine {
-            if !pbEngine.isRunning {
-                try? pbEngine.start()
-            }
-            if let player = playerNode, !player.isPlaying {
-                player.play()
-            }
-        } else {
-            isPlaybackReady = false
-            ensurePlaybackEngineOnQueue()
-        }
+        // Rebuild playbackEngine cleanly for .playback category so chirps, voice echo, and partner audio never hit a stale hardware sample rate
+        playbackEngine?.stop()
+        isPlaybackReady = false
+        ensurePlaybackEngineOnQueue()
         
         updateRouteDescriptionOnMain()
         logger.info("On-demand microphone capture stopped — iOS mic indicator turned OFF.")
@@ -335,10 +324,10 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.recordedNetworkChunks.removeAll(keepingCapacity: true)
             self.recordedPTTFloats.removeAll(keepingCapacity: true)
             
-            // If riding solo (or if loopback test is enabled while not paired with a real partner), automatically play back the recorded voice test!
+            // If riding solo (or if Echo Test is explicitly toggled on while paired), play back the recorded voice test
             let shouldAutoPlayTest = (!self.isCurrentlyPairedWithRealPartner || self.isLoopbackTestEnabled) && !capturedFloats.isEmpty
             
-            if shouldAutoPlayTest && !self.isCurrentlyPairedWithRealPartner {
+            if shouldAutoPlayTest {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
                     self?.playContiguousFloatSamples(capturedFloats) {}
                 }
