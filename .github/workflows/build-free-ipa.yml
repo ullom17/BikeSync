@@ -23,6 +23,15 @@ jobs:
       - name: Generate Xcode Project
         run: xcodegen generate
 
+      - name: Pre-Boot iOS Simulator in Background
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available | grep -E "iPhone (16|17)" | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
+          if [ -z "$SIM_UDID" ]; then
+            SIM_UDID=$(xcrun simctl list devices available | grep "iPhone" | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
+          fi
+          echo "SIM_UDID=$SIM_UDID" >> $GITHUB_ENV
+          xcrun simctl boot "$SIM_UDID" || true
+
       - name: Build Physical Device App (Unsigned Release)
         run: |
           xcodebuild \
@@ -48,12 +57,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-          SIM_UDID=$(xcrun simctl list devices available | grep -E "iPhone (16|17)" | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
-          if [ -z "$SIM_UDID" ]; then
-            SIM_UDID=$(xcrun simctl list devices available | grep "iPhone" | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')
-          fi
-          echo "Booting iOS Simulator UDID: $SIM_UDID"
-          xcrun simctl boot "$SIM_UDID" || true
+          echo "Waiting for pre-booted iOS Simulator UDID: $SIM_UDID"
           xcrun simctl bootstatus "$SIM_UDID" -b
 
           SIM_APP="build-sim/Build/Products/Debug-iphonesimulator/BikeSync.app"

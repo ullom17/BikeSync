@@ -294,7 +294,9 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     
     // MARK: - On-Demand Microphone Capture Engine (Active ONLY During PTT or Open Mic)
     private func startMicCaptureOnQueue() {
-        guard !isMicHardwareActive else { return }
+        // Skip redundant hardware boot if user already released PTT or muted/closed Live Call before audioQueue reached this block
+        let shouldRunMic = isPTTFlag || (isOpenMicFlag && !isMuted)
+        guard shouldRunMic, !isMicHardwareActive else { return }
         
         let session = AVAudioSession.sharedInstance()
         do {
@@ -411,6 +413,8 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         isPushToTalkPressed = true
         isVoiceGateOpen = true
+        isPTTFlag = true
+        isCapturingFlag = true
         
         audioQueue.async { [weak self] in
             guard let self = self else { return }
@@ -419,8 +423,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.startMicCaptureOnQueue()
             self.suppressMicCaptureUntil = Date().timeIntervalSince1970 + 0.09
             self.playChirpOnAudioQueue(rising: true)
-            self.isPTTFlag = true
-            self.isCapturingFlag = true
         }
     }
     
@@ -628,10 +630,21 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     
     // MARK: - Adaptive Jitter-Buffered Partner Voice Playback + Replay Buffer + Speed-Adaptive Volume
     public func playIncomingAudio(data: Data) {
+        let frameCount = UInt32(data.count / 2)
+        guard frameCount > 0 else { return }
+        
+        if Thread.isMainThread {
+            self.isReceivingPartnerVoice = true
+            self.hasLastPartnerMessageToReplay = true
+        } else {
+            DispatchQueue.main.async {
+                self.isReceivingPartnerVoice = true
+                self.hasLastPartnerMessageToReplay = true
+            }
+        }
+        
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            let frameCount = UInt32(data.count / 2)
-            guard frameCount > 0 else { return }
             
             let now = Date().timeIntervalSince1970
             let isNewStream = (now - self.lastIncomingAudioTimestamp) > 0.6
