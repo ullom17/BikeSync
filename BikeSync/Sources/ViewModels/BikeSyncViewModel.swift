@@ -13,6 +13,7 @@ public final class BikeSyncViewModel: ObservableObject {
     public var locationManager = LocationManager()
     public var metricsManager = RideMetricsManager()
     public var navManager = NavigationManager()
+    public var weatherManager = WeatherAndDaylightManager()
     public var healthKit = HealthKitService.shared
     
     // Map Camera (Stays in hardware-accelerated .userLocation follow mode by default)
@@ -33,11 +34,13 @@ public final class BikeSyncViewModel: ObservableObject {
     @Published public var displayedPartnerName: String = "Partner"
     @Published public var displayedPartnerSpeedMph: Double = 0.0
     @Published public var displayedPartnerIsTalking: Bool = false
+    @Published public var displayedPartnerBatteryPercent: Int?
     @Published public var toastBannerMessage: String?
     
     private var telemetryTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
     private var lastDistanceWarningTime: TimeInterval = 0
+    private var lastBatteryWarningLevel: Int = 100
     private var lastMapPartnerCoordUpdateTime: TimeInterval = 0
     private let notificationHaptic = UINotificationFeedbackGenerator()
     
@@ -77,6 +80,18 @@ public final class BikeSyncViewModel: ObservableObject {
         
         navManager.onSpeakTurnInstruction = { [weak self] instruction in
             self?.radioManager.speakAlert(instruction)
+        }
+        
+        metricsManager.onSplitRecorded = { [weak self] split in
+            guard let self = self else { return }
+            let label = split.isAutoMileSplit ? "Mile \(split.lapNumber)" : "Lap \(split.lapNumber)"
+            self.showToast("🏁 \(label) • \(split.formattedDuration) (\(String(format: "%.1f mph", split.averageSpeedMph)))")
+            if self.settings.mileSplitVoiceAnnouncementsEnabled {
+                let mins = split.durationSeconds / 60
+                let secs = split.durationSeconds % 60
+                let timeSpeech = mins > 0 ? "\(mins) minutes \(secs) seconds" : "\(secs) seconds"
+                self.radioManager.speakAlert("\(label) completed. Time: \(timeSpeech). Average speed: \(String(format: "%.1f", split.averageSpeedMph)) miles per hour.")
+            }
         }
         
         settings.applyIdleTimer()
@@ -121,6 +136,11 @@ public final class BikeSyncViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] loc in
                 guard let self = self else { return }
+                self.audioManager.currentCyclingSpeedMph = self.locationManager.currentSpeedMph
+                self.weatherManager.updateLocationAndHeading(
+                    coordinate: loc.coordinate,
+                    headingDegrees: self.locationManager.currentHeadingDegrees
+                )
                 self.metricsManager.processLocationUpdate(loc)
                 if self.metricsManager.isRideActive {
                     self.navManager.recordBreadcrumb(loc)
@@ -159,6 +179,7 @@ public final class BikeSyncViewModel: ObservableObject {
         guard let partner = radioManager.partnerTelemetry, radioManager.isPaired else {
             isPartnerExceedingDistanceAlert = false
             displayedPartnerCoordinate = nil
+            displayedPartnerBatteryPercent = nil
             let count = radioManager.discoveredRiders.count
             if radioManager.isPaired {
                 distanceStringToPartner = "Paired ✅"
@@ -210,6 +231,27 @@ public final class BikeSyncViewModel: ObservableObject {
             }
         } else if isPartnerExceedingDistanceAlert {
             isPartnerExceedingDistanceAlert = false
+        }
+        
+        // Partner Battery Percentage & Low-Battery Warning Alert
+        let partnerBattPct = Int(round(max(0.0, min(1.0, partner.batteryLevel)) * 100.0))
+        if partnerBattPct > 0 {
+            if displayedPartnerBatteryPercent != partnerBattPct {
+                displayedPartnerBatteryPercent = partnerBattPct
+            }
+            if settings.partnerBatteryAlertEnabled {
+                if partnerBattPct <= 10 && lastBatteryWarningLevel > 10 {
+                    lastBatteryWarningLevel = 10
+                    showToast("🪫 \(partner.riderName)'s battery is critically low (\(partnerBattPct)%)")
+                    radioManager.speakAlert("Warning: \(partner.riderName)'s phone battery is critically low at \(partnerBattPct) percent.")
+                } else if partnerBattPct <= 20 && lastBatteryWarningLevel > 20 {
+                    lastBatteryWarningLevel = 20
+                    showToast("🔋 \(partner.riderName)'s battery is low (\(partnerBattPct)%)")
+                    radioManager.speakAlert("\(partner.riderName)'s phone battery is at \(partnerBattPct) percent.")
+                } else if partnerBattPct > 25 {
+                    lastBatteryWarningLevel = 100
+                }
+            }
         }
         
         let correctedCoord = radioManager.isVirtualPartnerActive

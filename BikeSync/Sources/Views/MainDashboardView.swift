@@ -250,7 +250,10 @@ public struct MainDashboardView: View {
             
             // Primary Speedometer & Partner Selector Row (Isolated Subviews for 120Hz Map Stability)
             HStack(spacing: 8) {
-                IsolatedSpeedometerCard(locationManager: vm.locationManager) {
+                IsolatedSpeedometerCard(
+                    locationManager: vm.locationManager,
+                    settings: vm.settings
+                ) {
                     vm.isSettingsSheetPresented = true
                 }
                 partnerRadarCard
@@ -263,6 +266,22 @@ public struct MainDashboardView: View {
                 IsolatedRideComputerStrip(metricsManager: vm.metricsManager)
             }
             .buttonStyle(.plain)
+            
+            // Live Weather, Headwind/Tailwind & Sunset Countdown Strip (Individually Toggleable)
+            if vm.settings.showSunsetCountdown || vm.settings.showWeatherTemperature || vm.settings.showWindHeadwindIndicator {
+                IsolatedWeatherAndSunsetStrip(
+                    weatherManager: vm.weatherManager,
+                    settings: vm.settings
+                )
+            }
+            
+            // Live Elevation Profile Sparkline Strip (Visible during active ride when enabled)
+            if vm.settings.showLiveGradeAndElevationChart {
+                IsolatedElevationSparklineStrip(
+                    metricsManager: vm.metricsManager,
+                    locationManager: vm.locationManager
+                )
+            }
         }
     }
     
@@ -463,6 +482,15 @@ public struct MainDashboardView: View {
                             .font(.system(size: 14, weight: .heavy, design: .rounded))
                             .foregroundColor(.white)
                             .lineLimit(1)
+                        
+                        if let batt = vm.displayedPartnerBatteryPercent, vm.radioManager.isPaired {
+                            Text("\(batt)%")
+                                .font(.system(size: 9, weight: .black, design: .rounded))
+                                .foregroundColor(batt <= 20 ? CockpitTheme.neonCoral : CockpitTheme.neonGreen)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.white.opacity(0.12)))
+                        }
                     }
                     
                     Text(vm.partnerRelativePosition)
@@ -775,6 +803,7 @@ public struct MainDashboardView: View {
                 audioManager: vm.audioManager,
                 metricsManager: vm.metricsManager,
                 radioManager: vm.radioManager,
+                settings: vm.settings,
                 onStartOrEndRide: { vm.startOrEndRide() },
                 onOpenPairing: { vm.isPairingSheetPresented = true }
             )
@@ -939,6 +968,7 @@ public struct MainDashboardView: View {
 
 private struct IsolatedSpeedometerCard: View {
     @ObservedObject var locationManager: LocationManager
+    @ObservedObject var settings: AppSettingsManager
     let onOpenSettings: () -> Void
     
     var body: some View {
@@ -955,7 +985,7 @@ private struct IsolatedSpeedometerCard: View {
                         .foregroundColor(CockpitTheme.neonCyan)
                 }
                 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Label(locationManager.cardinalHeading, systemImage: "safari.fill")
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundColor(.white.opacity(0.75))
@@ -963,6 +993,16 @@ private struct IsolatedSpeedometerCard: View {
                     Text(String(format: "%.0f ft", locationManager.currentAltitudeFeet))
                         .font(.system(size: 10, weight: .semibold, design: .rounded))
                         .foregroundColor(.white.opacity(0.55))
+                    
+                    if settings.showLiveGradeAndElevationChart {
+                        let grade = locationManager.currentGradePercent
+                        Text(String(format: "%+.1f%%", grade))
+                            .font(.system(size: 9, weight: .black, design: .rounded))
+                            .foregroundColor(grade >= 2.5 ? CockpitTheme.neonAmber : (grade <= -2.5 ? CockpitTheme.neonCyan : CockpitTheme.neonGreen))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.white.opacity(0.1)))
+                    }
                 }
             }
             
@@ -1073,16 +1113,159 @@ private struct IsolatedRideComputerStrip: View {
     }
 }
 
+private struct IsolatedWeatherAndSunsetStrip: View {
+    @ObservedObject var weatherManager: WeatherAndDaylightManager
+    @ObservedObject var settings: AppSettingsManager
+    
+    var body: some View {
+        HStack(spacing: 8) {
+            if settings.showSunsetCountdown {
+                let mins = weatherManager.minutesUntilSunset ?? 120
+                let tint: Color = mins <= 25 ? CockpitTheme.neonCoral : (mins <= 60 ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
+                HStack(spacing: 4) {
+                    Image(systemName: "sunset.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(tint)
+                    Text(weatherManager.sunsetCountdownText)
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+            }
+            
+            if settings.showWeatherTemperature {
+                HStack(spacing: 4) {
+                    Image(systemName: weatherManager.weatherSymbolName)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(CockpitTheme.neonAmber)
+                    Text(weatherManager.temperatureFahrenheit != nil ? "\(weatherManager.temperatureFahrenheit!)°F" : "--°F")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+            }
+            
+            if settings.showWindHeadwindIndicator {
+                let isTailwind = weatherManager.relativeWindSummary.contains("Tailwind")
+                let isHeadwind = weatherManager.relativeWindSummary.contains("Headwind")
+                let windColor: Color = isTailwind ? CockpitTheme.neonGreen : (isHeadwind ? CockpitTheme.neonCoral : CockpitTheme.neonCyan)
+                HStack(spacing: 4) {
+                    Image(systemName: "wind")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(windColor)
+                    Text(weatherManager.relativeWindSummary)
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+            }
+            
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(CockpitTheme.deepGlass)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.ultraThinMaterial))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CockpitTheme.cardBorder, lineWidth: 1))
+        )
+    }
+}
+
+private struct IsolatedElevationSparklineStrip: View {
+    @ObservedObject var metricsManager: RideMetricsManager
+    @ObservedObject var locationManager: LocationManager
+    
+    var body: some View {
+        if metricsManager.isRideActive && metricsManager.liveElevationProfileFeet.count >= 2 {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("ELEVATION")
+                        .font(.system(size: 8, weight: .heavy, design: .rounded))
+                        .foregroundColor(.white.opacity(0.55))
+                    Text(String(format: "+%.0f ft", metricsManager.elevationGainFeet))
+                        .font(.system(size: 11, weight: .black, design: .rounded))
+                        .foregroundColor(CockpitTheme.neonGreen)
+                }
+                
+                ElevationProfileSparklineView(samples: metricsManager.liveElevationProfileFeet)
+                    .frame(height: 22)
+                
+                Text(String(format: "%+.1f%%", locationManager.currentGradePercent))
+                    .font(.system(size: 11, weight: .black, design: .rounded))
+                    .foregroundColor(locationManager.currentGradePercent >= 2.0 ? CockpitTheme.neonAmber : CockpitTheme.neonCyan)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(CockpitTheme.deepGlass)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.ultraThinMaterial))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(CockpitTheme.cardBorder, lineWidth: 1))
+            )
+        }
+    }
+}
+
+struct ElevationProfileSparklineView: View {
+    let samples: [Double]
+    
+    var body: some View {
+        GeometryReader { geo in
+            let minAlt = samples.min() ?? 0
+            let maxAlt = max(minAlt + 15.0, samples.max() ?? (minAlt + 15.0))
+            let range = max(1.0, maxAlt - minAlt)
+            let count = samples.count
+            
+            ZStack {
+                Path { path in
+                    guard count >= 2 else { return }
+                    for (idx, alt) in samples.enumerated() {
+                        let x = geo.size.width * CGFloat(idx) / CGFloat(max(1, count - 1))
+                        let normY = (alt - minAlt) / range
+                        let y = geo.size.height * (1.0 - CGFloat(normY))
+                        if idx == 0 {
+                            path.move(to: CGPoint(x: x, y: y))
+                        } else {
+                            path.addLine(to: CGPoint(x: x, y: y))
+                        }
+                    }
+                }
+                .stroke(
+                    LinearGradient(
+                        colors: [CockpitTheme.neonCyan, CockpitTheme.neonGreen],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+                )
+            }
+        }
+    }
+}
+
 private struct IsolatedBottomIntercomDeck: View {
     @ObservedObject var audioManager: AudioIntercomManager
     @ObservedObject var metricsManager: RideMetricsManager
     @ObservedObject var radioManager: MultipeerRadioManager
+    @ObservedObject var settings: AppSettingsManager
     let onStartOrEndRide: () -> Void
     let onOpenPairing: () -> Void
     
     var body: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if !metricsManager.isRideActive {
                     Button(action: onStartOrEndRide) {
                         HStack(spacing: 6) {
@@ -1091,37 +1274,70 @@ private struct IsolatedBottomIntercomDeck: View {
                         }
                         .font(.system(size: 13, weight: .heavy, design: .rounded))
                         .foregroundColor(.black)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 13)
                         .padding(.vertical, 9)
                         .background(Capsule().fill(CockpitTheme.neonGreen))
                     }
                 } else {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Button(action: {
                             metricsManager.togglePause()
                         }) {
                             Image(systemName: metricsManager.isPaused ? "play.fill" : "pause.fill")
                                 .font(.system(size: 13, weight: .heavy))
                                 .foregroundColor(.black)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 32, height: 32)
                                 .background(Circle().fill(CockpitTheme.neonAmber))
                         }
                         
+                        if settings.showLapSplitButton {
+                            Button(action: {
+                                metricsManager.recordManualLapSplit()
+                            }) {
+                                HStack(spacing: 2) {
+                                    Image(systemName: "flag.fill")
+                                    Text("+Lap")
+                                }
+                                .font(.system(size: 11, weight: .heavy, design: .rounded))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(CockpitTheme.neonCyan))
+                            }
+                        }
+                        
                         Button(action: onStartOrEndRide) {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 3) {
                                 Image(systemName: "flag.checkered")
                                 Text("Finish")
                             }
-                            .font(.system(size: 12, weight: .heavy, design: .rounded))
+                            .font(.system(size: 11, weight: .heavy, design: .rounded))
                             .foregroundColor(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 9)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
                             .background(Capsule().fill(CockpitTheme.neonCoral))
                         }
                     }
                 }
                 
                 Spacer(minLength: 2)
+                
+                // 1-Tap Replay Last Partner Voice Message ("What did you say?")
+                if audioManager.hasLastPartnerMessageToReplay {
+                    Button(action: {
+                        audioManager.replayLastPartnerVoiceMessage()
+                    }) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "gobackward")
+                            Text("Replay")
+                        }
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(CockpitTheme.neonAmber))
+                    }
+                }
                 
                 // Headset / Audio Route Pill
                 Button(action: onOpenPairing) {
@@ -1133,8 +1349,8 @@ private struct IsolatedBottomIntercomDeck: View {
                     }
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.white.opacity(0.9))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
                     .background(Capsule().fill(Color.white.opacity(0.1)))
                 }
                 
@@ -1143,14 +1359,14 @@ private struct IsolatedBottomIntercomDeck: View {
                     audioManager.isLoopbackTestEnabled.toggle()
                     audioManager.runQuickSpeakerAndHeadsetTest()
                 }) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: audioManager.isLoopbackTestEnabled ? "ear.badge.checkmark" : "ear")
-                        Text("Echo Test")
+                        Text("Echo")
                     }
                     .font(.system(size: 11, weight: .bold, design: .rounded))
                     .foregroundColor(audioManager.isLoopbackTestEnabled ? .black : .white.opacity(0.85))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
                     .background(
                         Capsule()
                             .fill(audioManager.isLoopbackTestEnabled ? CockpitTheme.neonCyan : Color.white.opacity(0.1))
@@ -1163,12 +1379,12 @@ private struct IsolatedBottomIntercomDeck: View {
                 }) {
                     HStack(spacing: 4) {
                         Image(systemName: audioManager.isOpenMicEnabled ? "mic.fill" : "mic.slash.fill")
-                        Text(audioManager.isOpenMicEnabled ? "Open Mic" : "PTT")
+                        Text(audioManager.isOpenMicEnabled ? "Open Mic" : "VOX")
                     }
                     .font(.system(size: 11, weight: .heavy, design: .rounded))
                     .foregroundColor(audioManager.isOpenMicEnabled ? .black : .white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 8)
                     .background(
                         Capsule()
                             .fill(audioManager.isOpenMicEnabled ? CockpitTheme.neonGreen : Color.white.opacity(0.12))
@@ -1245,36 +1461,48 @@ private struct IsolatedBottomIntercomDeck: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
-                    if !audioManager.isPushToTalkPressed {
-                        audioManager.beginPushToTalk()
+                    if settings.pttTriggerStyle == .holdToTalk {
+                        if !audioManager.isPushToTalkPressed {
+                            audioManager.beginPushToTalk()
+                        }
                     }
                 }
                 .onEnded { _ in
-                    audioManager.endPushToTalk()
+                    if settings.pttTriggerStyle == .tapToLatch {
+                        audioManager.toggleHandsFreeLatchedPTT()
+                    } else {
+                        audioManager.endPushToTalk()
+                    }
                 }
         )
     }
     
     private var pttHeadlineText: String {
         if audioManager.isPushToTalkPressed {
-            if radioManager.isPaired, let partner = radioManager.connectedPartnerName {
+            if audioManager.isLatchedHandsFreePTT {
+                return "🎙️ HANDS-FREE TALKING (AUTO-STOP ON SILENCE)"
+            } else if radioManager.isPaired, let partner = radioManager.connectedPartnerName {
                 return "🎙️ TRANSMITTING TO \(partner.uppercased())..."
             } else {
                 return "🎙️ RECORDING VOICE TEST... (SPEAK NOW)"
             }
         } else if audioManager.isPlayingBackAudio {
-            return "🔊 PLAYING BACK YOUR VOICE TEST..."
+            return "🔊 PLAYING BACK VOICE..."
         } else if audioManager.isReceivingPartnerVoice {
             return "🔊 \(radioManager.connectedPartnerName?.uppercased() ?? "PARTNER") IS SPEAKING..."
         } else if audioManager.isOpenMicEnabled {
             return audioManager.isVoiceGateOpen ? "🎙️ VOICE GATE OPEN • TRANSMITTING" : "OPEN MIC • HANDS-FREE STANDBY"
         } else {
-            return radioManager.isPaired ? "HOLD TO TALK TO \(radioManager.connectedPartnerName?.uppercased() ?? "PARTNER")" : "HOLD TO TALK (SOLO MIC TEST)"
+            let verb = settings.pttTriggerStyle == .tapToLatch ? "TAP TO TALK" : "HOLD TO TALK"
+            return radioManager.isPaired ? "\(verb) TO \(radioManager.connectedPartnerName?.uppercased() ?? "PARTNER")" : "\(verb) (SOLO MIC TEST)"
         }
     }
     
     private var pttSubtitleText: String {
         if audioManager.isPushToTalkPressed {
+            if audioManager.isLatchedHandsFreePTT {
+                return "Tap bar or headset button to stop (or pause speaking for 2s)"
+            }
             return radioManager.isPaired ? "Release thumb when finished speaking" : "Release thumb to hear your voice play back"
         } else if audioManager.isPlayingBackAudio {
             return "Playing through \(audioManager.audioRouteDescription)"
@@ -1283,9 +1511,8 @@ private struct IsolatedBottomIntercomDeck: View {
         } else if audioManager.isOpenMicEnabled {
             return radioManager.isPaired ? "Auto-transmits when you speak above wind noise" : "Speak to test Wind-Noise Gate"
         } else {
-            return radioManager.isPaired
-                ? "Audio output: \(audioManager.audioRouteDescription)"
-                : "Hold, speak & release to test \(audioManager.audioRouteDescription)"
+            let headsetHint = settings.headsetButtonPTTEnabled ? " • Or tap Headset Play button" : ""
+            return "\(audioManager.audioRouteDescription)\(headsetHint)"
         }
     }
 }
@@ -1578,6 +1805,8 @@ struct SettingsAndGarageSheet: View {
                         Text("1,000 ft apart").tag(1000.0)
                     }
                     
+                    Toggle("Partner Low-Battery Alert (< 20%)", isOn: $vm.settings.partnerBatteryAlertEnabled)
+                    
                     if !radioManager.savedPartners.isEmpty {
                         ForEach(radioManager.savedPartners) { partner in
                             HStack {
@@ -1622,16 +1851,47 @@ struct SettingsAndGarageSheet: View {
                     Text("Saved partners with Auto-Reconnect enabled will automatically link up whenever both phones open BikeSync.")
                 }
                 
-                // 4. INTERCOM AUDIO & WIND-NOISE GATE
+                // 4. INTERCOM AUDIO, MUSIC MIXING & HANDS-FREE PTT
                 Section {
                     HStack {
                         Label("Bluetooth Audio Output", systemImage: "airpodspro")
                         Spacer()
-                        Text(vm.audioManager.audioRouteDescription)
+                        Text(audioManager.audioRouteDescription)
                             .font(.system(size: 13))
                             .foregroundColor(.secondary)
                         BluetoothAudioRoutePicker()
                             .frame(width: 34, height: 34)
+                    }
+                    
+                    Picker("Music & Podcast Behavior", selection: $vm.settings.backgroundAudioMixMode) {
+                        ForEach(BackgroundAudioMixMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    
+                    Picker("PTT Trigger Mode", selection: $vm.settings.pttTriggerStyle) {
+                        ForEach(PTTTriggerStyle.allCases) { style in
+                            Text(style.rawValue).tag(style)
+                        }
+                    }
+                    
+                    Toggle("Headset Play/Pause Button Triggers PTT", isOn: $vm.settings.headsetButtonPTTEnabled)
+                    
+                    Toggle("Speed-Adaptive Wind Volume Boost", isOn: $vm.settings.speedAdaptiveVolumeEnabled)
+                    
+                    if vm.settings.speedAdaptiveVolumeEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Max High-Speed Boost (at 22+ mph)")
+                                Spacer()
+                                Text(String(format: "+%.0f%%", vm.settings.speedAdaptiveMaxBoost * 100))
+                                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                                    .foregroundColor(CockpitTheme.neonAmber)
+                            }
+                            Slider(value: $vm.settings.speedAdaptiveMaxBoost, in: 0.15...0.80, step: 0.05)
+                                .tint(CockpitTheme.neonAmber)
+                        }
+                        .padding(.vertical, 2)
                     }
                     
                     VStack(alignment: .leading, spacing: 6) {
@@ -1667,7 +1927,21 @@ struct SettingsAndGarageSheet: View {
                     Toggle("Walkie-Talkie PTT Chirp Tone", isOn: $vm.settings.walkieChirpEnabled)
                     Toggle("Mic Loopback Test (Hear Yourself)", isOn: $audioManager.isLoopbackTestEnabled)
                 } header: {
-                    Text("Audio, Headsets & Wind Squelch")
+                    Text("Audio, Music Ducking & Hands-Free PTT")
+                } footer: {
+                    Text("When 'Headset Play/Pause Button Triggers PTT' is enabled, tapping the button on your AirPods, Shokz, or handlebar media remote toggles talking hands-free.")
+                }
+                
+                // 5. WEATHER, SUNSET & ELEVATION HUD TOGGLES
+                Section {
+                    Toggle("Sunset Countdown Pill (Offline Solar Math)", isOn: $vm.settings.showSunsetCountdown)
+                    Toggle("Live Weather Temperature Pill", isOn: $vm.settings.showWeatherTemperature)
+                    Toggle("Headwind / Tailwind Indicator Pill", isOn: $vm.settings.showWindHeadwindIndicator)
+                    Toggle("Hill Grade % & Live Elevation Sparkline", isOn: $vm.settings.showLiveGradeAndElevationChart)
+                    Toggle("Show +Lap Split Button During Rides", isOn: $vm.settings.showLapSplitButton)
+                    Toggle("Spoken 1.0-Mile Split Announcements", isOn: $vm.settings.mileSplitVoiceAnnouncementsEnabled)
+                } header: {
+                    Text("Weather, Sunset, Elevation & Lap Splits")
                 }
                 
                 // 5. DISPLAY, MAP & CYCLING COMPUTER
@@ -2475,8 +2749,8 @@ struct RideLogbookSheet: View {
                     .padding(.vertical, 6)
                 }
                 
-                // Past Rides Log
-                Section("Past Rides") {
+                // Past Rides Log (Tap any ride for Route Replay Map & Lap Splits)
+                Section("Past Rides (Tap for Route Replay Map)") {
                     if metricsManager.rideHistory.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "bicycle")
@@ -2484,7 +2758,7 @@ struct RideLogbookSheet: View {
                                 .foregroundColor(.secondary)
                             Text("No completed rides saved yet.")
                                 .font(.system(size: 14, weight: .semibold))
-                            Text("Tap 'Start Ride' on the dashboard and 'Finish' when done to log your rides here.")
+                            Text("Tap 'Start Ride' on the dashboard and 'Finish' when done to log your rides and GPS route replay here.")
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
                                 .multilineTextAlignment(.center)
@@ -2493,25 +2767,30 @@ struct RideLogbookSheet: View {
                         .padding(.vertical, 20)
                     } else {
                         ForEach(metricsManager.rideHistory) { ride in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(ride.date.formatted(date: .abbreviated, time: .shortened))
-                                        .font(.system(size: 14, weight: .bold))
-                                    Spacer()
-                                    Text(String(format: "%.2f mi", ride.distanceMiles))
-                                        .font(.system(size: 16, weight: .black, design: .rounded))
-                                        .foregroundColor(CockpitTheme.neonGreen)
+                            NavigationLink {
+                                RideRouteReplayDetailView(ride: ride)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(ride.date.formatted(date: .abbreviated, time: .shortened))
+                                            .font(.system(size: 14, weight: .bold))
+                                        Spacer()
+                                        Text(String(format: "%.2f mi", ride.distanceMiles))
+                                            .font(.system(size: 16, weight: .black, design: .rounded))
+                                            .foregroundColor(CockpitTheme.neonGreen)
+                                    }
+                                    
+                                    HStack(spacing: 12) {
+                                        Label(ride.movingTimeFormatted, systemImage: "timer")
+                                        Label(String(format: "%.1f mph avg", ride.averageSpeedMph), systemImage: "speedometer")
+                                        Label(String(format: "+%.0f ft", ride.elevationGainFeet), systemImage: "arrow.up.right")
+                                        Label(String(format: "%.0f kcal", ride.caloriesBurned), systemImage: "flame.fill")
+                                    }
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.secondary)
                                 }
-                                
-                                HStack(spacing: 14) {
-                                    Label(ride.movingTimeFormatted, systemImage: "timer")
-                                    Label(String(format: "%.1f mph avg", ride.averageSpeedMph), systemImage: "speedometer")
-                                    Label(String(format: "%.0f kcal", ride.caloriesBurned), systemImage: "flame.fill")
-                                }
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(.secondary)
+                                .padding(.vertical, 4)
                             }
-                            .padding(.vertical, 4)
                         }
                         .onDelete { offsets in
                             metricsManager.deleteRides(at: offsets)
@@ -2539,6 +2818,133 @@ struct RideLogbookSheet: View {
                 .foregroundColor(CockpitTheme.neonCyan)
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+// MARK: - 🗺️ INTERACTIVE ROUTE REPLAY MAP, ELEVATION PROFILE & LAP SPLITS DETAIL VIEW
+struct RideRouteReplayDetailView: View {
+    let ride: CompletedRideSummary
+    @State private var mapCamera: MapCameraPosition = .automatic
+    
+    private var trackCoordinates: [CLLocationCoordinate2D] {
+        ride.routeTrack.map { $0.coordinate }
+    }
+    
+    private var altitudeSamples: [Double] {
+        ride.routeTrack.map { $0.altitudeFeet }
+    }
+    
+    var body: some View {
+        List {
+            // 1. Interactive Route Replay Map
+            Section("Recorded GPS Route Replay") {
+                if trackCoordinates.count >= 2 {
+                    Map(position: $mapCamera) {
+                        MapPolyline(coordinates: trackCoordinates)
+                            .stroke(CockpitTheme.neonCyan, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+                        
+                        if let start = trackCoordinates.first {
+                            Annotation("Start", coordinate: start) {
+                                Circle()
+                                    .fill(CockpitTheme.neonGreen)
+                                    .frame(width: 16, height: 16)
+                                    .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                            }
+                        }
+                        if let finish = trackCoordinates.last {
+                            Annotation("Finish", coordinate: finish) {
+                                Image(systemName: "flag.checkered.circle.fill")
+                                    .font(.system(size: 24))
+                                    .foregroundColor(CockpitTheme.neonCoral)
+                            }
+                        }
+                    }
+                    .frame(height: 240)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else {
+                    Text("Short or stationary test ride — ride at least 50 feet outdoors to record a full GPS polyline.")
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
+                        .padding(.vertical, 8)
+                }
+            }
+            
+            // 2. Ride Summary Metrics
+            Section("Ride Summary") {
+                HStack {
+                    Text("Distance")
+                    Spacer()
+                    Text(String(format: "%.2f mi", ride.distanceMiles))
+                        .fontWeight(.bold)
+                }
+                HStack {
+                    Text("Moving Time")
+                    Spacer()
+                    Text(ride.movingTimeFormatted)
+                        .fontWeight(.bold)
+                }
+                HStack {
+                    Text("Average / Max Speed")
+                    Spacer()
+                    Text(String(format: "%.1f / %.1f mph", ride.averageSpeedMph, ride.maxSpeedMph))
+                        .fontWeight(.bold)
+                }
+                HStack {
+                    Text("Elevation Gain")
+                    Spacer()
+                    Text(String(format: "+%.0f ft", ride.elevationGainFeet))
+                        .fontWeight(.bold)
+                }
+                HStack {
+                    Text("Active Calories")
+                    Spacer()
+                    Text(String(format: "%.0f kcal", ride.caloriesBurned))
+                        .fontWeight(.bold)
+                }
+            }
+            
+            // 3. Elevation Profile Graph
+            if altitudeSamples.count >= 2 {
+                Section("Elevation Profile") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(String(format: "Low: %.0f ft", altitudeSamples.min() ?? 0))
+                            Spacer()
+                            Text(String(format: "High: %.0f ft", altitudeSamples.max() ?? 0))
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.secondary)
+                        
+                        ElevationProfileSparklineView(samples: altitudeSamples)
+                            .frame(height: 64)
+                            .padding(.vertical, 4)
+                    }
+                }
+            }
+            
+            // 4. Mile Splits & Manual Laps
+            if !ride.lapSplits.isEmpty {
+                Section("Mile Splits & Laps") {
+                    ForEach(ride.lapSplits) { split in
+                        HStack {
+                            Text(split.isAutoMileSplit ? "Mile \(split.lapNumber)" : "Lap \(split.lapNumber)")
+                                .font(.system(size: 14, weight: .bold))
+                            Spacer()
+                            Text(split.formattedDuration)
+                                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                .foregroundColor(CockpitTheme.neonCyan)
+                            Text("•")
+                                .foregroundColor(.secondary)
+                            Text(String(format: "%.1f mph", split.averageSpeedMph))
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundColor(CockpitTheme.neonGreen)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle(ride.date.formatted(date: .abbreviated, time: .shortened))
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

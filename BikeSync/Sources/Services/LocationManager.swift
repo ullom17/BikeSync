@@ -1,15 +1,17 @@
 import Foundation
 import CoreLocation
 import CoreBluetooth
+import CoreMotion
 import OSLog
 
 private let logger = Logger(subsystem: "com.bikesync.app", category: "LocationManager")
 
-/// Combines High-Accuracy GPS, Differential GPS Baseline Calibration, and CoreBluetooth BLE RSSI Proximity Ranging
+/// Combines High-Accuracy GPS, Barometric Altimeter Hill Grade %, Differential GPS Baseline Calibration, and CoreBluetooth BLE RSSI Proximity Ranging
 public final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published public private(set) var userLocation: CLLocation?
     @Published public private(set) var currentSpeedMph: Double = 0.0
     @Published public private(set) var currentAltitudeFeet: Double = 0.0
+    @Published public private(set) var currentGradePercent: Double = 0.0
     @Published public private(set) var cardinalHeading: String = "N"
     @Published public private(set) var currentHeadingDegrees: Double = 0.0
     @Published public private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
@@ -20,6 +22,11 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     @Published public private(set) var latestPartnerRSSI: Int?
     
     private let locationManager = CLLocationManager()
+    private let altimeter = CMAltimeter()
+    private var latestBarometricRelativeMeters: Double?
+    private var lastGradeAnchorLocation: CLLocation?
+    private var lastGradeAnchorBaroMeters: Double?
+    private var smoothedGradePercent: Double = 0.0
     
     // Differential GPS Calibration Offset (cancels satellite multipath drift when two phones are side-by-side)
     private var dgpsLatOffset: Double = 0.0
@@ -72,6 +79,12 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         locationManager.startUpdatingLocation()
         if CLLocationManager.headingAvailable() {
             locationManager.startUpdatingHeading()
+        }
+        if CMAltimeter.isRelativeAltitudeAvailable() {
+            altimeter.startRelativeAltitudeUpdates(to: .main) { [weak self] data, _ in
+                guard let self = self, let relMeters = data?.relativeAltitude.doubleValue else { return }
+                self.latestBarometricRelativeMeters = relMeters
+            }
         }
     }
     
@@ -141,6 +154,33 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         }
         if abs(self.gpsAccuracyFeet - accFeet) >= 2.0 {
             self.gpsAccuracyFeet = accFeet
+        }
+        
+        // Calculate live Hill Grade % using Barometric Altimeter (or GPS altitude fallback) over 10m horizontal windows
+        if speedMph < 1.2 {
+            if abs(self.currentGradePercent) >= 0.2 {
+                self.currentGradePercent = 0.0
+            }
+        } else if let anchorLoc = lastGradeAnchorLocation {
+            let horizDistMeters = location.distance(from: anchorLoc)
+            if horizDistMeters >= 10.0 {
+                let deltaVertMeters: Double
+                if let currentBaro = latestBarometricRelativeMeters, let anchorBaro = lastGradeAnchorBaroMeters {
+                    deltaVertMeters = currentBaro - anchorBaro
+                } else {
+                    deltaVertMeters = location.altitude - anchorLoc.altitude
+                }
+                let rawGrade = max(-24.0, min(24.0, (deltaVertMeters / horizDistMeters) * 100.0))
+                smoothedGradePercent = (smoothedGradePercent * 0.6) + (rawGrade * 0.4)
+                if abs(self.currentGradePercent - smoothedGradePercent) >= 0.2 {
+                    self.currentGradePercent = smoothedGradePercent
+                }
+                lastGradeAnchorLocation = location
+                lastGradeAnchorBaroMeters = latestBarometricRelativeMeters
+            }
+        } else {
+            lastGradeAnchorLocation = location
+            lastGradeAnchorBaroMeters = latestBarometricRelativeMeters
         }
         
         if location.course >= 0 && speedMph > 2.5 {

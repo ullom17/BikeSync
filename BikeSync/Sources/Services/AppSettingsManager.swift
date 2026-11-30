@@ -17,7 +17,24 @@ public enum MapDisplayStyle: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// Central persistent settings manager for screen wake, audio squelch, alerts, and rider profile
+/// How BikeSync handles Spotify, Apple Music, Podcasts, or Audiobooks when a voice message arrives
+public enum BackgroundAudioMixMode: String, Codable, CaseIterable, Identifiable {
+    case duckMusic = "Lower Music Volume (Duck)"
+    case pauseMusic = "Pause Music & Auto-Resume"
+    case playOver = "Play Over at Full Volume"
+    
+    public var id: String { rawValue }
+}
+
+/// How the main PTT button on screen (and headset button) triggers transmission
+public enum PTTTriggerStyle: String, Codable, CaseIterable, Identifiable {
+    case holdToTalk = "Hold to Talk"
+    case tapToLatch = "1-Tap Talk (Auto-Stop on Silence)"
+    
+    public var id: String { rawValue }
+}
+
+/// Central persistent settings manager for screen wake, audio squelch, music mixing, hands-free PTT, weather, grade, and alerts
 public final class AppSettingsManager: ObservableObject {
     public static let shared = AppSettingsManager()
     
@@ -48,6 +65,12 @@ public final class AppSettingsManager: ObservableObject {
         }
     }
     
+    @Published public var partnerBatteryAlertEnabled: Bool {
+        didSet {
+            defaults.set(partnerBatteryAlertEnabled, forKey: "bikesync.partnerBatteryAlertEnabled")
+        }
+    }
+    
     /// Wind-noise gate threshold (0.02 = very sensitive, 0.45 = blocks heavy wind noise in Open Mic mode)
     @Published public var openMicWindGateThreshold: Float {
         didSet {
@@ -59,6 +82,41 @@ public final class AppSettingsManager: ObservableObject {
     @Published public var incomingVoiceVolumeBoost: Float {
         didSet {
             defaults.set(incomingVoiceVolumeBoost, forKey: "bikesync.incomingVoiceVolumeBoost")
+        }
+    }
+    
+    /// Music & Podcast Mixing Behavior (Duck vs Pause vs Play Over)
+    @Published public var backgroundAudioMixMode: BackgroundAudioMixMode {
+        didSet {
+            defaults.set(backgroundAudioMixMode.rawValue, forKey: "bikesync.backgroundAudioMixMode")
+        }
+    }
+    
+    /// PTT Trigger Style (Hold to Talk vs 1-Tap Latch with Auto-Silence Cutoff)
+    @Published public var pttTriggerStyle: PTTTriggerStyle {
+        didSet {
+            defaults.set(pttTriggerStyle.rawValue, forKey: "bikesync.pttTriggerStyle")
+        }
+    }
+    
+    /// Allows tapping the physical Play/Pause stem on AirPods / Shokz / Bluetooth handlebar remote to toggle PTT hands-free
+    @Published public var headsetButtonPTTEnabled: Bool {
+        didSet {
+            defaults.set(headsetButtonPTTEnabled, forKey: "bikesync.headsetButtonPTTEnabled")
+        }
+    }
+    
+    /// Automatically boosts incoming voice & alert volume as your cycling speed increases (10 -> 25+ mph)
+    @Published public var speedAdaptiveVolumeEnabled: Bool {
+        didSet {
+            defaults.set(speedAdaptiveVolumeEnabled, forKey: "bikesync.speedAdaptiveVolumeEnabled")
+        }
+    }
+    
+    /// Maximum extra volume multiplier added at 22+ mph (0.15 = +15%, 0.80 = +80%)
+    @Published public var speedAdaptiveMaxBoost: Float {
+        didSet {
+            defaults.set(speedAdaptiveMaxBoost, forKey: "bikesync.speedAdaptiveMaxBoost")
         }
     }
     
@@ -86,6 +144,43 @@ public final class AppSettingsManager: ObservableObject {
         }
     }
     
+    // MARK: - Grade, Elevation, Lap Splits & Weather Individual Toggles
+    @Published public var showLiveGradeAndElevationChart: Bool {
+        didSet {
+            defaults.set(showLiveGradeAndElevationChart, forKey: "bikesync.showLiveGradeAndElevationChart")
+        }
+    }
+    
+    @Published public var mileSplitVoiceAnnouncementsEnabled: Bool {
+        didSet {
+            defaults.set(mileSplitVoiceAnnouncementsEnabled, forKey: "bikesync.mileSplitVoiceAnnouncementsEnabled")
+        }
+    }
+    
+    @Published public var showLapSplitButton: Bool {
+        didSet {
+            defaults.set(showLapSplitButton, forKey: "bikesync.showLapSplitButton")
+        }
+    }
+    
+    @Published public var showSunsetCountdown: Bool {
+        didSet {
+            defaults.set(showSunsetCountdown, forKey: "bikesync.showSunsetCountdown")
+        }
+    }
+    
+    @Published public var showWeatherTemperature: Bool {
+        didSet {
+            defaults.set(showWeatherTemperature, forKey: "bikesync.showWeatherTemperature")
+        }
+    }
+    
+    @Published public var showWindHeadwindIndicator: Bool {
+        didSet {
+            defaults.set(showWindHeadwindIndicator, forKey: "bikesync.showWindHeadwindIndicator")
+        }
+    }
+    
     public init() {
         self.keepScreenAwake = defaults.object(forKey: "bikesync.keepScreenAwake") as? Bool ?? true
         if let rawStyle = defaults.string(forKey: "bikesync.mapStyle"),
@@ -96,12 +191,39 @@ public final class AppSettingsManager: ObservableObject {
         }
         self.followHeadingMode = defaults.object(forKey: "bikesync.followHeadingMode") as? Bool ?? false
         self.partnerDistanceAlertFeet = defaults.object(forKey: "bikesync.partnerDistanceAlertFeet") as? Double ?? 250.0
+        self.partnerBatteryAlertEnabled = defaults.object(forKey: "bikesync.partnerBatteryAlertEnabled") as? Bool ?? true
         self.openMicWindGateThreshold = defaults.object(forKey: "bikesync.openMicWindGateThreshold") as? Float ?? 0.10
         self.incomingVoiceVolumeBoost = defaults.object(forKey: "bikesync.incomingVoiceVolumeBoost") as? Float ?? 1.25
+        
+        if let rawMix = defaults.string(forKey: "bikesync.backgroundAudioMixMode"),
+           let mix = BackgroundAudioMixMode(rawValue: rawMix) {
+            self.backgroundAudioMixMode = mix
+        } else {
+            self.backgroundAudioMixMode = .duckMusic
+        }
+        
+        if let rawPTT = defaults.string(forKey: "bikesync.pttTriggerStyle"),
+           let style = PTTTriggerStyle(rawValue: rawPTT) {
+            self.pttTriggerStyle = style
+        } else {
+            self.pttTriggerStyle = .holdToTalk
+        }
+        
+        self.headsetButtonPTTEnabled = defaults.object(forKey: "bikesync.headsetButtonPTTEnabled") as? Bool ?? true
+        self.speedAdaptiveVolumeEnabled = defaults.object(forKey: "bikesync.speedAdaptiveVolumeEnabled") as? Bool ?? true
+        self.speedAdaptiveMaxBoost = defaults.object(forKey: "bikesync.speedAdaptiveMaxBoost") as? Float ?? 0.40
+        
         self.voicePromptsEnabled = defaults.object(forKey: "bikesync.voicePromptsEnabled") as? Bool ?? true
         self.walkieChirpEnabled = defaults.object(forKey: "bikesync.walkieChirpEnabled") as? Bool ?? true
         self.autoPauseEnabled = defaults.object(forKey: "bikesync.autoPauseEnabled") as? Bool ?? true
         self.riderWeightLbs = defaults.object(forKey: "bikesync.riderWeightLbs") as? Double ?? 175.0
+        
+        self.showLiveGradeAndElevationChart = defaults.object(forKey: "bikesync.showLiveGradeAndElevationChart") as? Bool ?? true
+        self.mileSplitVoiceAnnouncementsEnabled = defaults.object(forKey: "bikesync.mileSplitVoiceAnnouncementsEnabled") as? Bool ?? true
+        self.showLapSplitButton = defaults.object(forKey: "bikesync.showLapSplitButton") as? Bool ?? true
+        self.showSunsetCountdown = defaults.object(forKey: "bikesync.showSunsetCountdown") as? Bool ?? true
+        self.showWeatherTemperature = defaults.object(forKey: "bikesync.showWeatherTemperature") as? Bool ?? true
+        self.showWindHeadwindIndicator = defaults.object(forKey: "bikesync.showWindHeadwindIndicator") as? Bool ?? true
         
         applyIdleTimer()
     }

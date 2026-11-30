@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import AVKit
+import MediaPlayer
 import SwiftUI
 import UIKit
 import OSLog
@@ -33,22 +34,26 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     // UI State (Always updated on Main Thread)
     @Published public var isOpenMicEnabled: Bool = false
     @Published public var isPushToTalkPressed: Bool = false
+    @Published public var isLatchedHandsFreePTT: Bool = false
     @Published public var isMuted: Bool = false
     @Published public var isHeadsetConnected: Bool = false
     @Published public var audioRouteDescription: String = "Speaker"
     @Published public var currentInputLevel: Float = 0.0
     @Published public var audioBands: [Float] = Array(repeating: 0.14, count: 12)
-    /// When enabled (or automatically when holding PTT in Solo Mode), plays back your recorded phrase 0.35s after you release PTT
+    /// When enabled (or automatically when holding PTT in Solo Mode), plays back your recorded phrase 0.30s after you release PTT
     @Published public var isLoopbackTestEnabled: Bool = true
     @Published public var micPermissionGranted: Bool = false
     @Published public var isVoiceGateOpen: Bool = false
     @Published public var isPlayingBackAudio: Bool = false
     @Published public var isReceivingPartnerVoice: Bool = false
+    @Published public var hasLastPartnerMessageToReplay: Bool = false
     
     public weak var delegate: AudioIntercomDelegate?
     
     /// Set by ViewModel so PTT knows whether to auto-play back a local mic test when riding solo
     public var isCurrentlyPairedWithRealPartner: Bool = false
+    /// Live cycling speed in mph used for Speed-Adaptive Volume Boost
+    public var currentCyclingSpeedMph: Double = 0.0
     
     // Dedicated high-priority background queue so AVAudioSession / AVAudioEngine NEVER block the main UI thread
     private let audioQueue = DispatchQueue(label: "com.bikesync.audioEngineQueue", qos: .userInteractive)
@@ -58,16 +63,22 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     private var playerNode: AVAudioPlayerNode?
     private var isPlaybackReady = false
     
-    // On-Demand Microphone Capture Engine (ONLY runs while PTT is held or Open Mic is toggled ON!)
+    // On-Demand Microphone Capture Engine (ONLY runs while PTT is held/latched or Open Mic is toggled ON!)
     private var captureEngine: AVAudioEngine?
     private var isMicHardwareActive = false
     
     // Fast lock-free flags read by the real-time audio thread
     private var isCapturingFlag: Bool = false
     private var isPTTFlag: Bool = false
+    private var isLatchedPTTFlag: Bool = false
     private var isOpenMicFlag: Bool = false
     private var isPlayingBackFlag: Bool = false
     private var suppressMicCaptureUntil: TimeInterval = 0
+    
+    // Auto-silence cutoff tracking for 1-Tap Latch / Headset Button PTT
+    private var latchStartTimestamp: TimeInterval = 0
+    private var latchLastSpeechTimestamp: TimeInterval = 0
+    private var latchHasDetectedSpeech: Bool = false
     
     private let playbackFormat = AVAudioFormat(standardFormatWithSampleRate: AudioIntercomManager.sampleRate, channels: 1)!
     private var cachedRisingChirp: AVAudioPCMBuffer?
@@ -76,6 +87,10 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     // Pre-allocated recording buffers (accessed on audioQueue)
     private var recordedPTTFloats: [Float] = []
     private var recordedNetworkChunks: [Data] = []
+    
+    // Replay Last Partner Voice Message buffer
+    private var currentIncomingPartnerFloats: [Float] = []
+    private var lastCompletedPartnerFloats: [Float] = []
     
     // Adaptive Jitter Buffer for incoming live partner voice
     private var incomingJitterQueue: [AVAudioPCMBuffer] = []
@@ -94,21 +109,29 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         return isOpenMicEnabled || isPushToTalkPressed
     }
     
+    /// Dynamic volume multiplier combining user's manual Partner Voice Volume Boost + Speed-Adaptive Wind Volume Boost
+    public var effectivePlaybackGain: Float {
+        let baseBoost = AppSettingsManager.shared.incomingVoiceVolumeBoost
+        guard AppSettingsManager.shared.speedAdaptiveVolumeEnabled else { return baseBoost }
+        let speed = Float(max(0.0, currentCyclingSpeedMph))
+        // Scale linearly from 0% extra boost at 8 mph to 100% of speedAdaptiveMaxBoost at 22 mph
+        let speedFactor = min(1.0, max(0.0, (speed - 8.0) / 14.0))
+        let extraMultiplier = 1.0 + (speedFactor * AppSettingsManager.shared.speedAdaptiveMaxBoost)
+        return min(2.6, baseBoost * extraMultiplier)
+    }
+    
     public override init() {
         super.init()
         hapticRigid.prepare()
         hapticSoft.prepare()
         
-        // Pre-synthesize walkie-talkie chirp buffers in memory (takes < 0.2ms, zero runtime cost)
         cachedRisingChirp = Self.makeChirpBuffer(format: playbackFormat, rising: true)
         cachedFallingChirp = Self.makeChirpBuffer(format: playbackFormat, rising: false)
         
         monitorAudioRouteChanges()
+        setupHeadsetRemoteCommandCenterPTT()
         
-        // Start in Playback-Only mode so the orange iOS Microphone Warning Icon is OFF at launch!
-        audioQueue.async { [weak self] in
-            self?.ensurePlaybackEngineOnQueue()
-        }
+        updateRouteDescriptionOnMain()
         
         AVAudioApplication.requestRecordPermission { [weak self] granted in
             guard let self = self else { return }
@@ -118,7 +141,56 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    // MARK: - Playback-Only Engine (Zero Microphone Usage When Idle)
+    // MARK: - Hands-Free Headset Stem / Handlebar Media Button PTT (MPRemoteCommandCenter)
+    private func setupHeadsetRemoteCommandCenterPTT() {
+        let commandCenter = MPRemoteCommandCenter.shared()
+        
+        let handler: (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus = { [weak self] _ in
+            guard let self = self, AppSettingsManager.shared.headsetButtonPTTEnabled else {
+                return .commandFailed
+            }
+            DispatchQueue.main.async {
+                self.toggleHandsFreeLatchedPTT()
+            }
+            return .success
+        }
+        
+        commandCenter.togglePlayPauseCommand.isEnabled = true
+        commandCenter.togglePlayPauseCommand.addTarget(handler: handler)
+        commandCenter.nextTrackCommand.isEnabled = true
+        commandCenter.nextTrackCommand.addTarget(handler: handler)
+    }
+    
+    /// Toggles 1-Tap Hands-Free Latched PTT (triggered by tapping the screen in 1-Tap mode or pressing AirPods/Headset button)
+    public func toggleHandsFreeLatchedPTT() {
+        if isPushToTalkPressed {
+            isLatchedHandsFreePTT = false
+            isLatchedPTTFlag = false
+            endPushToTalk()
+        } else {
+            isLatchedHandsFreePTT = true
+            isLatchedPTTFlag = true
+            let now = Date().timeIntervalSince1970
+            latchStartTimestamp = now
+            latchLastSpeechTimestamp = now
+            latchHasDetectedSpeech = false
+            beginPushToTalk()
+        }
+    }
+    
+    // MARK: - Background Music / Podcast Mixing (Duck vs Pause & Auto-Resume vs Play Over)
+    private func playbackCategoryOptionsForUserSetting() -> AVAudioSession.CategoryOptions {
+        switch AppSettingsManager.shared.backgroundAudioMixMode {
+        case .duckMusic:
+            return [.mixWithOthers, .duckOthers]
+        case .pauseMusic:
+            // Omitting .mixWithOthers pauses Spotify / Apple Music / Podcasts while voice plays
+            return []
+        case .playOver:
+            return [.mixWithOthers]
+        }
+    }
+    
     private func ensurePlaybackEngineOnQueue() {
         if isPlaybackReady, let engine = playbackEngine, engine.isRunning {
             return
@@ -127,18 +199,16 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         let session = AVAudioSession.sharedInstance()
         do {
             if isMicHardwareActive {
-                try session.setCategory(
-                    .playAndRecord,
-                    mode: .default,
-                    options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers]
-                )
+                var opts: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
+                if AppSettingsManager.shared.backgroundAudioMixMode == .duckMusic {
+                    opts.insert(.mixWithOthers)
+                    opts.insert(.duckOthers)
+                } else if AppSettingsManager.shared.backgroundAudioMixMode == .playOver {
+                    opts.insert(.mixWithOthers)
+                }
+                try session.setCategory(.playAndRecord, mode: .default, options: opts)
             } else {
-                // Playback-only category guarantees the orange iOS Mic Warning Icon is OFF when not talking
-                try session.setCategory(
-                    .playback,
-                    mode: .default,
-                    options: [.mixWithOthers]
-                )
+                try session.setCategory(.playback, mode: .default, options: playbackCategoryOptionsForUserSetting())
             }
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
@@ -165,17 +235,28 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
+    /// Deactivates our audio session with .notifyOthersOnDeactivation when voice ends so Spotify/Apple Music restores volume or auto-resumes!
+    private func restoreBackgroundMusicIfIdleOnQueue() {
+        guard !isMicHardwareActive && !isPlayingBackFlag && !isReceivingPartnerVoice else { return }
+        playbackEngine?.stop()
+        isPlaybackReady = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    
     // MARK: - On-Demand Microphone Capture Engine (Active ONLY During PTT or Open Mic)
     private func startMicCaptureOnQueue() {
         guard !isMicHardwareActive else { return }
         
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .default,
-                options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers]
-            )
+            var opts: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
+            if AppSettingsManager.shared.backgroundAudioMixMode == .duckMusic {
+                opts.insert(.mixWithOthers)
+                opts.insert(.duckOthers)
+            } else if AppSettingsManager.shared.backgroundAudioMixMode == .playOver {
+                opts.insert(.mixWithOthers)
+            }
+            try session.setCategory(.playAndRecord, mode: .default, options: opts)
             try session.setPreferredSampleRate(48000.0)
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
@@ -183,7 +264,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             logger.error("AVAudioSession playAndRecord switch error: \(error.localizedDescription)")
         }
         
-        // Rebuild playbackEngine after category switch so outputNode hardware sample rate is always 100% matched
         playbackEngine?.stop()
         isPlaybackReady = false
         isMicHardwareActive = true
@@ -210,7 +290,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.captureEngine = capEngine
             self.isMicHardwareActive = true
             updateRouteDescriptionOnMain()
-            logger.info("On-demand microphone capture started (PTT / Open Mic active).")
+            logger.info("On-demand microphone capture started.")
         } catch {
             logger.error("Failed to start captureEngine: \(error.localizedDescription)")
         }
@@ -226,31 +306,29 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
         captureEngine = nil
         
-        // Switch AVAudioSession back to .playback so iOS immediately turns OFF the orange Mic Warning Indicator!
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(
-                .playback,
-                mode: .default,
-                options: [.mixWithOthers]
-            )
+            try session.setCategory(.playback, mode: .default, options: playbackCategoryOptionsForUserSetting())
             try session.setActive(true)
         } catch {
             logger.error("AVAudioSession restore to playback error: \(error.localizedDescription)")
         }
         
-        // Rebuild playbackEngine cleanly for .playback category so chirps, voice echo, and partner audio never hit a stale hardware sample rate
         playbackEngine?.stop()
         isPlaybackReady = false
         ensurePlaybackEngineOnQueue()
-        
         updateRouteDescriptionOnMain()
-        logger.info("On-demand microphone capture stopped — iOS mic indicator turned OFF.")
     }
     
     // MARK: - Instant Zero-Latency UI Actions
     public func toggleOpenMic() {
         hapticRigid.impactOccurred()
+        if isPushToTalkPressed {
+            isLatchedHandsFreePTT = false
+            isLatchedPTTFlag = false
+            isPushToTalkPressed = false
+            isPTTFlag = false
+        }
         isOpenMicEnabled.toggle()
         let enabled = isOpenMicEnabled
         isOpenMicFlag = enabled
@@ -271,6 +349,9 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                     self.stopMicCaptureOnQueue()
                 }
                 self.playChirpOnAudioQueue(rising: false)
+                self.audioQueue.asyncAfter(deadline: .now() + 0.25) {
+                    self.restoreBackgroundMusicIfIdleOnQueue()
+                }
             }
         }
     }
@@ -279,7 +360,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         guard !isPushToTalkPressed else { return }
         hapticRigid.impactOccurred(intensity: 1.0)
         
-        // Update UI state immediately (0.0ms latency)
         isPushToTalkPressed = true
         isVoiceGateOpen = true
         
@@ -288,7 +368,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.recordedPTTFloats.removeAll(keepingCapacity: true)
             self.recordedNetworkChunks.removeAll(keepingCapacity: true)
             self.startMicCaptureOnQueue()
-            // Suppress mic for 90ms while rising chirp plays so the mic never records the chirp tone
             self.suppressMicCaptureUntil = Date().timeIntervalSince1970 + 0.09
             self.playChirpOnAudioQueue(rising: true)
             self.isPTTFlag = true
@@ -301,6 +380,8 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         hapticSoft.impactOccurred(intensity: 0.8)
         
         isPushToTalkPressed = false
+        isLatchedHandsFreePTT = false
+        isLatchedPTTFlag = false
         if !isOpenMicEnabled {
             isVoiceGateOpen = false
             resetVisualizer()
@@ -311,7 +392,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.isPTTFlag = false
             self.isCapturingFlag = self.isOpenMicFlag
             
-            // Immediately release the microphone hardware if Open Mic is not active!
             if !self.isOpenMicFlag {
                 self.stopMicCaptureOnQueue()
             }
@@ -324,12 +404,15 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.recordedNetworkChunks.removeAll(keepingCapacity: true)
             self.recordedPTTFloats.removeAll(keepingCapacity: true)
             
-            // If riding solo (or if Echo Test is explicitly toggled on while paired), play back the recorded voice test
             let shouldAutoPlayTest = (!self.isCurrentlyPairedWithRealPartner || self.isLoopbackTestEnabled) && !capturedFloats.isEmpty
             
             if shouldAutoPlayTest {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak self] in
                     self?.playContiguousFloatSamples(capturedFloats) {}
+                }
+            } else {
+                self.audioQueue.asyncAfter(deadline: .now() + 0.25) {
+                    self.restoreBackgroundMusicIfIdleOnQueue()
                 }
             }
             
@@ -341,15 +424,29 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    /// Dedicated 1-Tap Audio System Test (Plays a crystal-clear HD test tone to verify headset/speaker volume without opening the mic)
+    /// Replays the most recent incoming partner voice message ("What did you say?")
+    public func replayLastPartnerVoiceMessage() {
+        hapticRigid.impactOccurred()
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            let samples = self.lastCompletedPartnerFloats.isEmpty ? self.currentIncomingPartnerFloats : self.lastCompletedPartnerFloats
+            guard !samples.isEmpty else { return }
+            self.playContiguousFloatSamples(samples) {}
+        }
+    }
+    
+    /// Dedicated 1-Tap Audio System Test (Plays a crystal-clear HD test tone to verify headset/speaker volume)
     public func runQuickSpeakerAndHeadsetTest() {
         hapticRigid.impactOccurred()
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             self.ensurePlaybackEngineOnQueue()
             self.playChirpOnAudioQueue(rising: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                self.scheduleChirpAsync(rising: false)
+            self.audioQueue.asyncAfter(deadline: .now() + 0.15) {
+                self.playChirpOnAudioQueue(rising: false)
+            }
+            self.audioQueue.asyncAfter(deadline: .now() + 0.45) {
+                self.restoreBackgroundMusicIfIdleOnQueue()
             }
         }
     }
@@ -362,7 +459,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         let frameLength = Int(buffer.frameLength)
         guard frameLength > 1, let floatData = buffer.floatChannelData?[0] else { return }
         
-        // Fast RMS calculation (stride by 4 for minimal CPU overhead)
         var sumSquares: Float = 0.0
         var count: Int = 0
         var idx = 0
@@ -380,6 +476,24 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         if isPTTFlag {
             shouldPassGate = true
+            // Auto-silence cutoff when using 1-Tap Latch or Headset Button PTT:
+            // Stops automatically after 2.2s of silence once you finish speaking (or after 4.5s if you never spoke)
+            if isLatchedPTTFlag {
+                if normalizedLevel >= max(0.08, gateThreshold) {
+                    latchHasDetectedSpeech = true
+                    latchLastSpeechTimestamp = now
+                } else {
+                    let silenceDuration = now - latchLastSpeechTimestamp
+                    let totalElapsed = now - latchStartTimestamp
+                    if (latchHasDetectedSpeech && silenceDuration >= 2.2) || (!latchHasDetectedSpeech && totalElapsed >= 4.5) {
+                        isLatchedPTTFlag = false
+                        DispatchQueue.main.async { [weak self] in
+                            self?.endPushToTalk()
+                        }
+                        return
+                    }
+                }
+            }
         } else if isOpenMicFlag {
             if normalizedLevel >= gateThreshold {
                 lastVoiceAboveGateTimestamp = now
@@ -389,7 +503,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             }
         }
         
-        // Throttle UI spectrum visualizer updates to 8 Hz (every 125ms)
         if (now - lastUIUpdateTimestamp) >= 0.125 {
             lastUIUpdateTimestamp = now
             let displayLevel = shouldPassGate ? normalizedLevel : 0.08
@@ -405,7 +518,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         guard shouldPassGate else { return }
         
-        // Resample to 24,000 Hz with linear interpolation & soft limiter
         let ratio = hardwareSampleRate / Self.sampleRate
         let outSampleCount = Int(Double(frameLength - 1) / ratio)
         guard outSampleCount > 0 else { return }
@@ -423,11 +535,9 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             let s1 = floatData[min(frameLength - 1, baseIndex + 1)]
             let interpolated = s0 + (s1 - s0) * frac
             
-            // Gentle low-pass smoothing
             let smoothed = (interpolated * 0.85) + (lastFilteredSample * 0.15)
             lastFilteredSample = smoothed
             
-            // Clean vocal presence boost with soft-clipping protection
             let gained = smoothed * 1.4 * max(1.0, boost * 0.85)
             let limited = gained / (1.0 + abs(gained) * 0.35)
             let clamped = max(-0.98, min(0.98, limited))
@@ -449,7 +559,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         delegate?.audioIntercom(self, didCaptureAudioChunk: packetData)
     }
     
-    // MARK: - Adaptive Jitter-Buffered Partner Voice Playback
+    // MARK: - Adaptive Jitter-Buffered Partner Voice Playback + Replay Buffer + Speed-Adaptive Volume
     public func playIncomingAudio(data: Data) {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
@@ -464,17 +574,37 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                   let floatPtr = pcmBuffer.floatChannelData?[0] else { return }
             
             pcmBuffer.frameLength = frameCount
-            let boost = AppSettingsManager.shared.incomingVoiceVolumeBoost
+            let dynamicGain = self.effectivePlaybackGain
+            
+            let now = Date().timeIntervalSince1970
+            let isNewStream = (now - self.lastIncomingAudioTimestamp) > 0.6
+            self.lastIncomingAudioTimestamp = now
+            
+            if isNewStream {
+                if !self.currentIncomingPartnerFloats.isEmpty {
+                    self.lastCompletedPartnerFloats = self.currentIncomingPartnerFloats
+                }
+                self.currentIncomingPartnerFloats.removeAll(keepingCapacity: true)
+                self.isJitterBuffering = true
+                self.incomingJitterQueue.removeAll(keepingCapacity: true)
+                DispatchQueue.main.async {
+                    self.isReceivingPartnerVoice = true
+                    self.hasLastPartnerMessageToReplay = true
+                }
+            }
             
             data.withUnsafeBytes { rawPtr in
                 guard let int16Base = rawPtr.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
                 let count = Int(frameCount)
                 for i in 0..<count {
-                    let normalized = (Float(int16Base[i]) / 32767.0) * boost
-                    floatPtr[i] = max(-0.98, min(0.98, normalized))
+                    let rawFloat = Float(int16Base[i]) / 32767.0
+                    if self.currentIncomingPartnerFloats.count < 240_000 {
+                        self.currentIncomingPartnerFloats.append(rawFloat)
+                    }
+                    let amplified = rawFloat * dynamicGain
+                    floatPtr[i] = max(-0.98, min(0.98, amplified))
                 }
                 
-                // 12-sample micro-fade at packet edges to guarantee zero boundary clicks
                 let ramp = min(12, count / 4)
                 if ramp > 1 {
                     for r in 0..<ramp {
@@ -485,21 +615,8 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                 }
             }
             
-            let now = Date().timeIntervalSince1970
-            let isNewStream = (now - self.lastIncomingAudioTimestamp) > 0.6
-            self.lastIncomingAudioTimestamp = now
-            
-            if isNewStream {
-                self.isJitterBuffering = true
-                self.incomingJitterQueue.removeAll(keepingCapacity: true)
-                DispatchQueue.main.async {
-                    self.isReceivingPartnerVoice = true
-                }
-            }
-            
             if self.isJitterBuffering {
                 self.incomingJitterQueue.append(pcmBuffer)
-                // Cushion 2 packets (~80ms) before starting playback so wireless jitter never causes dropouts
                 if self.incomingJitterQueue.count >= 2 {
                     self.isJitterBuffering = false
                     for queued in self.incomingJitterQueue {
@@ -513,12 +630,19 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             } else {
                 playerNode.scheduleBuffer(pcmBuffer, at: nil, options: []) { [weak self] in
                     guard let self = self else { return }
-                    let elapsed = Date().timeIntervalSince1970 - self.lastIncomingAudioTimestamp
-                    if elapsed > 0.55 {
-                        DispatchQueue.main.async {
-                            if self.isReceivingPartnerVoice {
-                                self.isReceivingPartnerVoice = false
+                    self.audioQueue.async {
+                        let elapsed = Date().timeIntervalSince1970 - self.lastIncomingAudioTimestamp
+                        if elapsed > 0.55 {
+                            if !self.currentIncomingPartnerFloats.isEmpty {
+                                self.lastCompletedPartnerFloats = self.currentIncomingPartnerFloats
                             }
+                            DispatchQueue.main.async {
+                                if self.isReceivingPartnerVoice {
+                                    self.isReceivingPartnerVoice = false
+                                }
+                                self.hasLastPartnerMessageToReplay = !self.lastCompletedPartnerFloats.isEmpty
+                            }
+                            self.restoreBackgroundMusicIfIdleOnQueue()
                         }
                     }
                 }
@@ -529,7 +653,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    // MARK: - Contiguous Playback for Solo Audio Test & Virtual Partner Echo
+    // MARK: - Contiguous Playback for Solo Audio Test, Virtual Partner Echo & Replay Last Message
     public func playEchoTransmission(chunks: [Data], completion: @escaping () -> Void) {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
@@ -539,19 +663,20 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             }
             
             var allFloats: [Float] = []
-            let boost = AppSettingsManager.shared.incomingVoiceVolumeBoost
-            
             for chunk in chunks {
                 let count = chunk.count / 2
                 chunk.withUnsafeBytes { rawPtr in
                     guard let base = rawPtr.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
                     for i in 0..<count {
-                        let f = (Float(base[i]) / 32767.0) * boost
+                        let f = Float(base[i]) / 32767.0
                         allFloats.append(max(-0.98, min(0.98, f)))
                     }
                 }
             }
-            
+            self.lastCompletedPartnerFloats = allFloats
+            DispatchQueue.main.async {
+                self.hasLastPartnerMessageToReplay = true
+            }
             self.playContiguousFloatSamples(allFloats, completion: completion)
         }
     }
@@ -587,9 +712,10 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             pcmBuffer.frameLength = frameCount
             let count = samples.count
             let fadeSamples = min(300, count / 6)
+            let gain = self.effectivePlaybackGain
             
             for i in 0..<count {
-                var val = samples[i]
+                var val = max(-0.98, min(0.98, samples[i] * gain))
                 if i < fadeSamples {
                     val *= Float(i) / Float(fadeSamples)
                 } else if i > (count - fadeSamples) {
@@ -612,6 +738,9 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                 DispatchQueue.main.async {
                     self.isPlayingBackAudio = false
                     completion()
+                }
+                self.audioQueue.asyncAfter(deadline: .now() + 0.20) {
+                    self.restoreBackgroundMusicIfIdleOnQueue()
                 }
             }
         }
@@ -676,7 +805,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         self.audioBands = Array(repeating: 0.14, count: 12)
     }
     
-    // MARK: - Safe Route Change Monitoring (No Feedback Loops!)
+    // MARK: - Safe Route Change Monitoring
     private func monitorAudioRouteChanges() {
         NotificationCenter.default.addObserver(
             self,
@@ -687,7 +816,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     }
     
     @objc private func handleRouteChange(notification: Notification) {
-        // ONLY react when a physical headset/Bluetooth device is newly connected or disconnected!
         guard let userInfo = notification.userInfo,
               let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
@@ -702,7 +830,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             guard let self = self else { return }
             self.playbackEngine?.stop()
             self.isPlaybackReady = false
-            self.ensurePlaybackEngineOnQueue()
             if self.isMicHardwareActive {
                 self.isMicHardwareActive = false
                 self.captureEngine?.inputNode.removeTap(onBus: 0)
