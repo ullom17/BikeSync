@@ -536,6 +536,8 @@ public struct MainDashboardView: View {
                 Text(label)
                     .font(.system(size: 11, weight: .heavy, design: .rounded))
                     .foregroundColor(.white.opacity(0.6))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                 Text(value)
                     .font(.system(size: 18, weight: .black, design: .rounded))
                     .foregroundColor(.white)
@@ -1855,7 +1857,7 @@ private struct IsolatedActiveRideBottomDeck: View {
             if audioManager.isMuted {
                 return "MUTED • TAP TO UNMUTE"
             }
-            return audioManager.isVoiceGateOpen ? "TRANSMITTING VOICE" : "LIVE CALL • TAP TO MUTE"
+            return audioManager.isVoiceGateOpen ? "TRANSMITTING VOICE" : "LIVE CALL ACTIVE"
         } else {
             return settings.pttTriggerStyle == .tapToLatch ? "1-TAP TO TALK" : "HOLD TO TALK"
         }
@@ -1873,9 +1875,9 @@ private struct IsolatedActiveRideBottomDeck: View {
             return "Playing • \(audioManager.audioRouteDescription)"
         } else if audioManager.isOpenMicEnabled {
             if audioManager.isMuted {
-                return "Mic OFF • Listening on \(audioManager.audioRouteDescription)"
+                return "Mic OFF • \(audioManager.audioRouteDescription)"
             }
-            return "Hands-free • \(audioManager.audioRouteDescription)"
+            return "Tap bar to Mute • \(audioManager.audioRouteDescription)"
         } else {
             return "Mic OFF • \(audioManager.audioRouteDescription)"
         }
