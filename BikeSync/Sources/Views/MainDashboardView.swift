@@ -350,11 +350,9 @@ public struct MainDashboardView: View {
             
             Spacer(minLength: 8)
             
-            HStack {
-                Spacer()
+            dockAligned {
                 routePreviewRightDock
             }
-            .padding(.horizontal, 12)
             
             Spacer(minLength: 8)
             
@@ -592,17 +590,14 @@ public struct MainDashboardView: View {
                     .transition(.scale.combined(with: .opacity))
             }
             
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
             
-            // Split Left (Ride Actions) & Right (Map Zoom/Compass) Rails inside Open Map Zone
-            HStack(alignment: .center) {
-                activeRideLeftDock
-                Spacer(minLength: 16)
-                activeRideRightDock
+            // Unified Floating Dock (Right Side by Default, Flippable to Left Side in Settings)
+            dockAligned {
+                activeRideDock
             }
-            .padding(.horizontal, 12)
             
-            Spacer(minLength: 6)
+            Spacer(minLength: 4)
             
             IsolatedActiveRideBottomDeck(
                 audioManager: vm.audioManager,
@@ -766,11 +761,9 @@ public struct MainDashboardView: View {
             
             Spacer(minLength: 8)
             
-            HStack {
-                Spacer()
+            dockAligned {
                 exploreRightDock
             }
-            .padding(.horizontal, 12)
             
             Spacer(minLength: 8)
             
@@ -1054,16 +1047,50 @@ public struct MainDashboardView: View {
         .background(glassCardBackground(cornerRadius: 20))
     }
     
-    // MARK: - Mode-Specific Glove-Friendly Map Docks (54x54pt Touch Targets)
+    // MARK: - Mode-Specific Glove-Friendly Floating Map Docks (Configurable Right / Left Side)
+    private func dockAligned<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack {
+            if vm.settings.mapControlsSide == .right {
+                Spacer()
+                content()
+            } else {
+                content()
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 12)
+    }
+    
+    private var zoomRockerButtons: some View {
+        VStack(spacing: 0) {
+            Button(action: { vm.zoomInMap() }) {
+                Image(systemName: "plus")
+                    .font(.system(size: 23, weight: .bold))
+                    .foregroundColor(CockpitTheme.neonCyan)
+                    .frame(width: 52, height: 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            
+            Rectangle()
+                .fill(Color.white.opacity(0.16))
+                .frame(width: 34, height: 1)
+            
+            Button(action: { vm.zoomOutMap() }) {
+                Image(systemName: "minus")
+                    .font(.system(size: 23, weight: .bold))
+                    .foregroundColor(CockpitTheme.neonCyan)
+                    .frame(width: 52, height: 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+    
     private var routePreviewRightDock: some View {
-        VStack(spacing: 8) {
-            floatingDockButton(icon: "plus", label: "", tint: CockpitTheme.neonCyan, size: 54, iconSize: 26) {
-                vm.zoomInMap()
-            }
-            floatingDockButton(icon: "minus", label: "", tint: CockpitTheme.neonCyan, size: 54, iconSize: 26) {
-                vm.zoomOutMap()
-            }
-            floatingDockButton(icon: "arrow.up.left.and.down.right.magnifyingglass", label: "Fit", tint: CockpitTheme.neonGreen, size: 54, iconSize: 20) {
+        VStack(spacing: 6) {
+            zoomRockerButtons
+            floatingDockButton(icon: "arrow.up.left.and.down.right.magnifyingglass", label: "Fit", tint: CockpitTheme.neonGreen, width: 52, height: 48, iconSize: 20) {
                 if !vm.navManager.routeCoordinates.isEmpty {
                     vm.frameCoordinatesOnMap(vm.navManager.routeCoordinates)
                 } else if let dest = vm.navManager.currentDestination {
@@ -1071,24 +1098,21 @@ public struct MainDashboardView: View {
                 }
             }
         }
-        .padding(6)
-        .background(glassCardBackground(cornerRadius: 26))
+        .padding(.horizontal, 5)
+        .padding(.vertical, 6)
+        .background(glassCardBackground(cornerRadius: 24))
     }
     
     private var exploreRightDock: some View {
-        VStack(spacing: 6) {
-            floatingDockButton(icon: "plus", label: "", tint: CockpitTheme.neonCyan, size: 52, iconSize: 25) {
-                vm.zoomInMap()
-            }
-            floatingDockButton(icon: "minus", label: "", tint: CockpitTheme.neonCyan, size: 52, iconSize: 25) {
-                vm.zoomOutMap()
-            }
+        VStack(spacing: 5) {
+            zoomRockerButtons
             floatingDockButton(
                 icon: vm.settings.followHeadingMode ? "location.north.line.fill" : "safari.fill",
                 label: vm.settings.followHeadingMode ? "Head" : "North",
                 tint: CockpitTheme.neonCyan,
                 isActive: vm.settings.followHeadingMode,
-                size: 52,
+                width: 52,
+                height: 46,
                 iconSize: 20
             ) {
                 vm.toggleHeadingFollowMode()
@@ -1097,7 +1121,8 @@ public struct MainDashboardView: View {
                 icon: "location.fill",
                 label: "Center",
                 tint: CockpitTheme.neonGreen,
-                size: 52,
+                width: 52,
+                height: 46,
                 iconSize: 20
             ) {
                 vm.recenterOnUser()
@@ -1107,7 +1132,8 @@ public struct MainDashboardView: View {
                 label: "Pin",
                 tint: vm.isDropPinModeActive ? CockpitTheme.neonCoral : .white,
                 isActive: vm.isDropPinModeActive,
-                size: 52,
+                width: 52,
+                height: 46,
                 iconSize: 20
             ) {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
@@ -1115,31 +1141,46 @@ public struct MainDashboardView: View {
                 }
             }
         }
-        .padding(6)
-        .background(glassCardBackground(cornerRadius: 26))
+        .padding(.horizontal, 5)
+        .padding(.vertical, 6)
+        .background(glassCardBackground(cornerRadius: 24))
     }
     
-    private var activeRideLeftDock: some View {
-        VStack(spacing: 8) {
+    private var activeRideDock: some View {
+        VStack(spacing: 3) {
+            zoomRockerButtons
+            floatingDockButton(
+                icon: vm.settings.followHeadingMode ? "location.north.line.fill" : "safari.fill",
+                label: vm.settings.followHeadingMode ? "Head" : "North",
+                tint: CockpitTheme.neonCyan,
+                isActive: vm.settings.followHeadingMode,
+                width: 52,
+                height: 44,
+                iconSize: 20
+            ) {
+                vm.toggleHeadingFollowMode()
+            }
+            floatingDockButton(
+                icon: "location.fill",
+                label: "Center",
+                tint: CockpitTheme.neonGreen,
+                width: 52,
+                height: 44,
+                iconSize: 20
+            ) {
+                vm.recenterOnUser()
+            }
             floatingDockButton(
                 icon: "plus.circle.fill",
                 label: "+ Stop",
                 tint: CockpitTheme.neonAmber,
-                size: 54,
-                iconSize: 22
+                width: 52,
+                height: 44,
+                iconSize: 20
             ) {
                 vm.openAddStopSearch()
             }
-            floatingDockButton(
-                icon: "square.grid.2x2.fill",
-                label: "Hub",
-                tint: CockpitTheme.neonCyan,
-                size: 54,
-                iconSize: 21
-            ) {
-                vm.toggleFullHubDuringRide(true)
-            }
-            if vm.radioManager.isPaired {
+            if vm.radioManager.isPaired && vm.settings.showQuickAlertButton {
                 Menu {
                     ForEach(QuickAlertPing.allCases) { ping in
                         Button {
@@ -1149,53 +1190,32 @@ public struct MainDashboardView: View {
                         }
                     }
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: 2) {
                         Image(systemName: "bell.and.waves.left.and.right.fill")
-                            .font(.system(size: 22, weight: .bold))
+                            .font(.system(size: 20, weight: .bold))
                             .foregroundColor(CockpitTheme.neonAmber)
                         Text("Alert")
-                            .font(.system(size: 11, weight: .heavy, design: .rounded))
+                            .font(.system(size: 10.5, weight: .heavy, design: .rounded))
                             .foregroundColor(.white.opacity(0.85))
                             .lineLimit(1)
                     }
-                    .frame(width: 54, height: 54)
+                    .frame(width: 52, height: 44)
                 }
             }
-        }
-        .padding(6)
-        .background(glassCardBackground(cornerRadius: 26))
-    }
-    
-    private var activeRideRightDock: some View {
-        VStack(spacing: 8) {
-            floatingDockButton(icon: "plus", label: "", tint: CockpitTheme.neonCyan, size: 54, iconSize: 26) {
-                vm.zoomInMap()
-            }
-            floatingDockButton(icon: "minus", label: "", tint: CockpitTheme.neonCyan, size: 54, iconSize: 26) {
-                vm.zoomOutMap()
-            }
             floatingDockButton(
-                icon: vm.settings.followHeadingMode ? "location.north.line.fill" : "safari.fill",
-                label: vm.settings.followHeadingMode ? "Head" : "North",
+                icon: "square.grid.2x2.fill",
+                label: "Hub",
                 tint: CockpitTheme.neonCyan,
-                isActive: vm.settings.followHeadingMode,
-                size: 54,
-                iconSize: 21
+                width: 52,
+                height: 44,
+                iconSize: 19
             ) {
-                vm.toggleHeadingFollowMode()
-            }
-            floatingDockButton(
-                icon: "location.fill",
-                label: "Center",
-                tint: CockpitTheme.neonGreen,
-                size: 54,
-                iconSize: 21
-            ) {
-                vm.recenterOnUser()
+                vm.toggleFullHubDuringRide(true)
             }
         }
-        .padding(6)
-        .background(glassCardBackground(cornerRadius: 26))
+        .padding(.horizontal, 5)
+        .padding(.vertical, 5)
+        .background(glassCardBackground(cornerRadius: 24))
     }
     
     private func floatingDockButton(
@@ -1203,26 +1223,27 @@ public struct MainDashboardView: View {
         label: String,
         tint: Color,
         isActive: Bool = false,
-        size: CGFloat = 54,
-        iconSize: CGFloat = 22,
+        width: CGFloat = 52,
+        height: CGFloat = 46,
+        iconSize: CGFloat = 20,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(spacing: 3) {
+            VStack(spacing: 2) {
                 Image(systemName: icon)
                     .font(.system(size: iconSize, weight: .bold))
                     .foregroundColor(isActive ? .black : tint)
                 if !label.isEmpty {
                     Text(label)
-                        .font(.system(size: 11, weight: .heavy, design: .rounded))
+                        .font(.system(size: 10.5, weight: .heavy, design: .rounded))
                         .foregroundColor(isActive ? .black.opacity(0.85) : .white.opacity(0.85))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
             }
-            .frame(width: size, height: size)
+            .frame(width: width, height: height)
             .background(
-                Circle()
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(isActive ? tint : Color.clear)
             )
         }
@@ -2473,6 +2494,13 @@ struct SettingsAndGarageSheet: View {
                         }
                     }
                     
+                    Picker("Map Controls Menu Side", selection: $vm.settings.mapControlsSide) {
+                        ForEach(MapControlsSide.allCases) { side in
+                            Text(side.rawValue).tag(side)
+                        }
+                    }
+                    
+                    Toggle("Show Partner Alert Button on Map", isOn: $vm.settings.showQuickAlertButton)
                     Toggle("3D Course-Up Compass Rotation", isOn: $vm.settings.followHeadingMode)
                     
                     Stepper(value: $vm.settings.riderWeightLbs, in: 80...350, step: 5) {

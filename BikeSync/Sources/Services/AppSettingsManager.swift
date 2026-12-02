@@ -17,6 +17,13 @@ public enum MapDisplayStyle: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+public enum MapControlsSide: String, Codable, CaseIterable, Identifiable {
+    case right = "Right Side"
+    case left = "Left Side"
+    
+    public var id: String { rawValue }
+}
+
 /// Primary Intercom Operating Mode: Classic Walkie-Talkie (PTT) vs Continuous Phone-Call Style (Smart Bike Call)
 public enum IntercomOperatingMode: String, Codable, CaseIterable, Identifiable {
     case pushToTalk = "Push-to-Talk (Walkie-Talkie)"
@@ -234,6 +241,18 @@ public final class AppSettingsManager: ObservableObject {
         }
     }
     
+    @Published public var mapControlsSide: MapControlsSide {
+        didSet {
+            defaults.set(mapControlsSide.rawValue, forKey: "bikesync.mapControlsSide")
+        }
+    }
+    
+    @Published public var showQuickAlertButton: Bool {
+        didSet {
+            defaults.set(showQuickAlertButton, forKey: "bikesync.showQuickAlertButton")
+        }
+    }
+    
     public init() {
         self.keepScreenAwake = defaults.object(forKey: "bikesync.keepScreenAwake") as? Bool ?? true
         if let rawStyle = defaults.string(forKey: "bikesync.mapStyle"),
@@ -291,6 +310,14 @@ public final class AppSettingsManager: ObservableObject {
         self.showSunsetCountdown = defaults.object(forKey: "bikesync.showSunsetCountdown") as? Bool ?? true
         self.showWeatherTemperature = defaults.object(forKey: "bikesync.showWeatherTemperature") as? Bool ?? true
         self.showWindHeadwindIndicator = defaults.object(forKey: "bikesync.showWindHeadwindIndicator") as? Bool ?? true
+        
+        if let rawSide = defaults.string(forKey: "bikesync.mapControlsSide"),
+           let side = MapControlsSide(rawValue: rawSide) {
+            self.mapControlsSide = side
+        } else {
+            self.mapControlsSide = .right
+        }
+        self.showQuickAlertButton = defaults.object(forKey: "bikesync.showQuickAlertButton") as? Bool ?? true
         
         applyIdleTimer()
     }

@@ -281,7 +281,7 @@ public final class AutomatedSelfTestHarness {
                         detail: "MissingPrivacyKeys=\(missingKeys.isEmpty ? "None" : missingKeys.joined(separator: ",")), BonjourService='_\(MultipeerRadioManager.serviceType)._tcp' (\(hasBonjour))"
                     )
                     
-                    // 8. Verify Clean UI Mode State Machine (Explore -> Route Preview -> Let's Ride -> Active Ride -> Hub Return)
+                    // 8. Verify Clean UI Mode State Machine + Map Side & Alert Visibility Settings
                     let initialExploreOk = (vm.selectedTab == .map && !vm.isRoutePreviewActive && !vm.isInFocusedRideMode)
                     vm.previewRouteToDestination(testDest)
                     let previewOk = (vm.isRoutePreviewActive && !vm.isInFocusedRideMode)
@@ -291,13 +291,21 @@ public final class AutomatedSelfTestHarness {
                     let hubExpandedOk = (!vm.isInFocusedRideMode && vm.isFullHubExpandedDuringRide && vm.metricsManager.isRideActive)
                     vm.toggleFullHubDuringRide(false)
                     let returnedToRideOk = vm.isInFocusedRideMode
+                    let origSide = vm.settings.mapControlsSide
+                    let origAlert = vm.settings.showQuickAlertButton
+                    vm.settings.mapControlsSide = .left
+                    let sideFlippedOk = (vm.settings.mapControlsSide == .left)
+                    vm.settings.showQuickAlertButton = false
+                    let alertHiddenOk = (!vm.settings.showQuickAlertButton)
+                    vm.settings.mapControlsSide = origSide
+                    vm.settings.showQuickAlertButton = origAlert
                     vm.metricsManager.stopRide()
                     vm.clearDestinationAndSync()
-                    let uiModesPassed = initialExploreOk && previewOk && focusedRideOk && hubExpandedOk && returnedToRideOk
+                    let uiModesPassed = initialExploreOk && previewOk && focusedRideOk && hubExpandedOk && returnedToRideOk && sideFlippedOk && alertHiddenOk
                     record(
                         "8. Clean UI Modes (Explore -> Route Preview -> Let's Ride -> Active Ride -> Hub Return)",
                         passed: uiModesPassed,
-                        detail: "Explore=\(initialExploreOk), Preview=\(previewOk), ActiveRide=\(focusedRideOk), HubReturn=\(hubExpandedOk), BackToRide=\(returnedToRideOk)"
+                        detail: "Explore=\(initialExploreOk), Preview=\(previewOk), ActiveRide=\(focusedRideOk), HubReturn=\(hubExpandedOk), BackToRide=\(returnedToRideOk), DockSideToggle=\(sideFlippedOk), AlertToggle=\(alertHiddenOk)"
                     )
                     
                     logLines.append("--------------------------------------------------")
