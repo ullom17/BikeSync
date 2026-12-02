@@ -68,7 +68,29 @@ public final class AutomatedSelfTestHarness {
                     longitude: -105.0070
                 )
                 vm.previewRouteToDestination(previewDest, addToPlan: false)
-            case "active-ride", "dashboard":
+            case "solo-ride":
+                vm.metricsManager.startRide()
+                for i in 1...12 {
+                    let c = CLLocationCoordinate2D(latitude: baseCoord.latitude + Double(i) * 0.0003, longitude: baseCoord.longitude + Double(i) * 0.0003)
+                    let loc = CLLocation(
+                        coordinate: c,
+                        altitude: 1605.0 + Double(i) * 1.8,
+                        horizontalAccuracy: 4.0,
+                        verticalAccuracy: 3.0,
+                        course: 45.0,
+                        speed: 6.4,
+                        timestamp: Date().addingTimeInterval(Double(i) * 6.0)
+                    )
+                    vm.metricsManager.processLocationUpdate(loc)
+                }
+                vm.metricsManager.syncElapsedForTest(seconds: 75)
+                vm.navManager.setDestination(
+                    NavDestination(name: "Cherry Creek Trail", subtitle: "Denver Bikeway", latitude: 39.7545, longitude: -105.0070),
+                    from: baseCoord
+                )
+                vm.isRoutePreviewActive = false
+                vm.isFullHubExpandedDuringRide = false
+            case "paired-ride", "active-ride", "dashboard":
                 vm.metricsManager.startRide()
                 for i in 1...12 {
                     let c = CLLocationCoordinate2D(latitude: baseCoord.latitude + Double(i) * 0.0003, longitude: baseCoord.longitude + Double(i) * 0.0003)

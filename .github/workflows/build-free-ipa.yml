@@ -94,8 +94,8 @@ jobs:
             exit 1
           fi
 
-          # Capture live iPhone Simulator UI screenshots across all 4 core screens
-          for SCREEN in explore route-preview active-ride settings; do
+          # Capture live iPhone Simulator UI screenshots across all 5 core screens
+          for SCREEN in explore route-preview solo-ride paired-ride settings; do
             xcrun simctl terminate "$SIM_UDID" com.bikesync.app || true
             sleep 1
             xcrun simctl launch "$SIM_UDID" com.bikesync.app "--autotest-screen=$SCREEN"
