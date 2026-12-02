@@ -149,6 +149,15 @@ public struct MainDashboardView: View {
                 .mapControls {
                     MapScaleView()
                 }
+                .onMapCameraChange(frequency: .onEnd) { context in
+                    vm.handleMapCameraEnded(distance: context.camera.distance)
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 14)
+                        .onChanged { _ in
+                            vm.userDidManuallyPanMap()
+                        }
+                )
                 .simultaneousGesture(
                     SpatialTapGesture()
                         .onEnded { event in

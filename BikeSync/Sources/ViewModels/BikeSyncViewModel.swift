@@ -61,6 +61,9 @@ public final class BikeSyncViewModel: ObservableObject {
     private var lastBatteryWarningLevel: Int = 100
     private var lastMapPartnerCoordUpdateTime: TimeInterval = 0
     private var hasSnappedToInitialTrailZoom: Bool = false
+    private var lastCameraGlideTimestamp: TimeInterval = 0
+    private var lastCameraCenterCoordinate: CLLocationCoordinate2D?
+    private var lastProgrammaticCameraTimestamp: TimeInterval = 0
     /// True when the map camera should continuously follow the rider at their chosen trail zoom level
     public var isCameraFollowingUser: Bool = true
     /// Default trail-level camera altitude distance in meters (~380m = detailed trail & street view, 3x closer than standard city zoom)
@@ -163,9 +166,9 @@ public final class BikeSyncViewModel: ObservableObject {
                     if !self.hasSnappedToInitialTrailZoom && loc.horizontalAccuracy > 0 && loc.horizontalAccuracy < 100 {
                         self.hasSnappedToInitialTrailZoom = true
                         self.isCameraFollowingUser = true
-                        self.applyTrailZoomCamera(at: loc.coordinate)
+                        self.applyTrailZoomCamera(at: loc.coordinate, isContinuousGlide: false)
                     } else if self.isCameraFollowingUser {
-                        self.applyTrailZoomCamera(at: loc.coordinate)
+                        self.applyTrailZoomCamera(at: loc.coordinate, isContinuousGlide: true)
                     }
                 }
                 self.audioManager.currentCyclingSpeedMph = self.locationManager.currentSpeedMph
@@ -196,8 +199,8 @@ public final class BikeSyncViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self = self else { return }
-                if self.settings.followHeadingMode && self.isCameraFollowingUser && !self.isRoutePreviewActive {
-                    self.applyTrailZoomCamera()
+                if self.settings.followHeadingMode && self.isCameraFollowingUser && !self.isRoutePreviewActive && self.locationManager.currentSpeedMph <= 2.8 {
+                    self.applyTrailZoomCamera(isContinuousGlide: false)
                 }
                 self.recalculatePartnerDisplay()
             }
@@ -390,19 +393,64 @@ public final class BikeSyncViewModel: ObservableObject {
         }
     }
     
-    // MARK: - Navigation, Trail Zoom, Compass & Camera Controls
-    public func applyTrailZoomCamera(at coord: CLLocationCoordinate2D? = nil) {
+    // MARK: - Navigation, Trail Zoom, Compass & Smooth Camera Controls
+    public func applyTrailZoomCamera(at coord: CLLocationCoordinate2D? = nil, isContinuousGlide: Bool = false) {
         let targetCoord = coord ?? locationManager.effectiveCoordinate
         let heading = settings.followHeadingMode ? locationManager.currentHeadingDegrees : 0.0
         let pitch = settings.followHeadingMode ? 28.0 : 0.0
-        mapPosition = .camera(
-            MapCamera(
-                centerCoordinate: targetCoord,
-                distance: currentCameraDistanceMeters,
-                heading: heading,
-                pitch: pitch
-            )
-        )
+        let now = Date().timeIntervalSince1970
+        
+        if isContinuousGlide {
+            if locationManager.currentSpeedMph < 1.0, let lastCenter = lastCameraCenterCoordinate {
+                let d = CLLocation(latitude: lastCenter.latitude, longitude: lastCenter.longitude)
+                    .distance(from: CLLocation(latitude: targetCoord.latitude, longitude: targetCoord.longitude))
+                if d < 0.8 {
+                    return
+                }
+            }
+            
+            let rawDelta = lastCameraGlideTimestamp > 0 ? (now - lastCameraGlideTimestamp) : 1.05
+            let glideDuration = min(1.20, max(0.55, rawDelta + 0.06))
+            lastCameraGlideTimestamp = now
+            lastCameraCenterCoordinate = targetCoord
+            lastProgrammaticCameraTimestamp = now
+            
+            withAnimation(.linear(duration: glideDuration)) {
+                mapPosition = .camera(
+                    MapCamera(
+                        centerCoordinate: targetCoord,
+                        distance: currentCameraDistanceMeters,
+                        heading: heading,
+                        pitch: pitch
+                    )
+                )
+            }
+        } else {
+            lastCameraCenterCoordinate = targetCoord
+            lastProgrammaticCameraTimestamp = now
+            withAnimation(.easeInOut(duration: 0.35)) {
+                mapPosition = .camera(
+                    MapCamera(
+                        centerCoordinate: targetCoord,
+                        distance: currentCameraDistanceMeters,
+                        heading: heading,
+                        pitch: pitch
+                    )
+                )
+            }
+        }
+    }
+    
+    public func userDidManuallyPanMap() {
+        isCameraFollowingUser = false
+    }
+    
+    public func handleMapCameraEnded(distance: Double) {
+        let now = Date().timeIntervalSince1970
+        guard (now - lastProgrammaticCameraTimestamp) > 0.6, !isRoutePreviewActive, distance > 0 else {
+            return
+        }
+        currentCameraDistanceMeters = min(28000.0, max(90.0, distance))
     }
     
     public func zoomInMap() {
@@ -440,7 +488,10 @@ public final class BikeSyncViewModel: ObservableObject {
             center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
             span: MKCoordinateSpan(latitudeDelta: min(5.0, spanLat), longitudeDelta: min(5.0, spanLon))
         )
-        mapPosition = .region(region)
+        lastProgrammaticCameraTimestamp = Date().timeIntervalSince1970
+        withAnimation(.easeInOut(duration: 0.45)) {
+            mapPosition = .region(region)
+        }
         showToast("Framing Both Bikes on Map")
     }
     
@@ -478,12 +529,15 @@ public final class BikeSyncViewModel: ObservableObject {
         let centerLat = ((minLat + maxLat) / 2.0) - (spanLat * 0.14)
         let centerLon = (minLon + maxLon) / 2.0
         isCameraFollowingUser = false
-        mapPosition = .region(
-            MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
-                span: MKCoordinateSpan(latitudeDelta: spanLat, longitudeDelta: spanLon)
+        lastProgrammaticCameraTimestamp = Date().timeIntervalSince1970
+        withAnimation(.easeInOut(duration: 0.45)) {
+            mapPosition = .region(
+                MKCoordinateRegion(
+                    center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
+                    span: MKCoordinateSpan(latitudeDelta: spanLat, longitudeDelta: spanLon)
+                )
             )
-        )
+        }
     }
     
     public func previewRouteToDestination(_ dest: NavDestination, addToPlan: Bool = false) {

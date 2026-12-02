@@ -58,8 +58,8 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        // 1.5m distance filter & 5-degree heading filter eliminates 60Hz idle sensor noise
-        locationManager.distanceFilter = 1.5
+        // kCLDistanceFilterNone gives steady 1.0 Hz updates for silky linear map gliding
+        locationManager.distanceFilter = kCLDistanceFilterNone
         locationManager.headingFilter = 5.0
         locationManager.activityType = .fitness
         locationManager.pausesLocationUpdatesAutomatically = false
@@ -183,9 +183,10 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
             lastGradeAnchorBaroMeters = latestBarometricRelativeMeters
         }
         
-        if location.course >= 0 && speedMph > 2.5 {
-            self.currentHeadingDegrees = location.course
-            let newCardinal = Self.cardinalDirection(from: location.course)
+        if location.course >= 0 && speedMph > 2.2 {
+            let smoothed = smoothAngle(current: self.currentHeadingDegrees, target: location.course, alpha: 0.45)
+            self.currentHeadingDegrees = smoothed
+            let newCardinal = Self.cardinalDirection(from: smoothed)
             if self.cardinalHeading != newCardinal {
                 self.cardinalHeading = newCardinal
             }
@@ -193,21 +194,34 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
     }
     
     public func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        // When moving at cycling speed, GPS course drives heading cleanly without handlebar vibration jitter
+        guard currentSpeedMph <= 2.8 else { return }
+        
         let now = Date().timeIntervalSince1970
         // Throttle heading UI updates to max 4 Hz (every 0.25s) so magnetometer never floods SwiftUI
         guard (now - lastHeadingUIUpdateTime) >= 0.25 else { return }
         lastHeadingUIUpdateTime = now
         
-        let heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
-        guard heading >= 0 else { return }
+        let rawHeading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        guard rawHeading >= 0 else { return }
         
-        if abs(self.currentHeadingDegrees - heading) >= 4.0 {
-            self.currentHeadingDegrees = heading
-            let newCardinal = Self.cardinalDirection(from: heading)
+        let smoothed = smoothAngle(current: self.currentHeadingDegrees, target: rawHeading, alpha: 0.35)
+        if abs(self.currentHeadingDegrees - smoothed) >= 3.0 {
+            self.currentHeadingDegrees = smoothed
+            let newCardinal = Self.cardinalDirection(from: smoothed)
             if self.cardinalHeading != newCardinal {
                 self.cardinalHeading = newCardinal
             }
         }
+    }
+    
+    private func smoothAngle(current: Double, target: Double, alpha: Double) -> Double {
+        var delta = (target - current).truncatingRemainder(dividingBy: 360.0)
+        if delta > 180.0 { delta -= 360.0 }
+        if delta < -180.0 { delta += 360.0 }
+        var result = (current + delta * alpha).truncatingRemainder(dividingBy: 360.0)
+        if result < 0 { result += 360.0 }
+        return result
     }
     
     // MARK: - Differential GPS & BLE Sensor-Fused Partner Distance
