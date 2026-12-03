@@ -34,7 +34,7 @@ public final class AutomatedSelfTestHarness {
     }
     
     private func prepareDemoStateForScreenshots(on vm: BikeSyncViewModel, screen: String) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
             let baseCoord = CLLocationCoordinate2D(latitude: 39.7392, longitude: -104.9903)
             vm.locationManager.locationManager(
                 CLLocationManager(),
@@ -116,6 +116,10 @@ public final class AutomatedSelfTestHarness {
                     from: baseCoord
                 )
                 vm.audioManager.setIntercomOperatingMode(.liveBikeCall)
+                let fakeInt16 = [Int16](repeating: 4500, count: 1200)
+                let fakeAudioData = fakeInt16.withUnsafeBufferPointer { Data(buffer: $0) }
+                vm.audioManager.playIncomingAudio(data: fakeAudioData)
+                vm.showToast("Shared Ride Plan (1 stop) with Partner")
                 vm.isRoutePreviewActive = false
                 vm.isFullHubExpandedDuringRide = false
             case "pairing-alert":

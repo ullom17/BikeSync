@@ -170,36 +170,48 @@ public struct MainDashboardView: View {
             }
             .ignoresSafeArea()
             
-            // 2. MODE-SPECIFIC MAP OVERLAYS (Route Preview, Focused Active Ride, or Pre-Ride Explore)
-            if vm.isRoutePreviewActive {
-                routePreviewOverlay
-            } else if vm.isInFocusedRideMode {
-                focusedRideOverlay
-            } else if vm.selectedTab == .map {
-                exploreMapOverlay
-            } else {
-                embeddedTabContainer
-            }
-            
-            // 3. FLOATING 4-TAB BAR (Visible whenever NOT in Focused Ride Mode or Route Preview)
-            if !vm.isInFocusedRideMode && !vm.isRoutePreviewActive {
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    bottomTabBar
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 4)
+            // 2. BOUNDED SCREEN-WIDTH OVERLAY LAYER (Prevents wide HUD rows or long toasts from expanding ZStack beyond screen bounds)
+            GeometryReader { geo in
+                ZStack {
+                    if !vm.isInFocusedRideMode && !vm.isRoutePreviewActive && vm.selectedTab != .map {
+                        Color(UIColor.systemGroupedBackground)
+                            .ignoresSafeArea()
+                    }
+                    
+                    // MODE-SPECIFIC MAP OVERLAYS (Route Preview, Focused Active Ride, or Pre-Ride Explore)
+                    if vm.isRoutePreviewActive {
+                        routePreviewOverlay
+                    } else if vm.isInFocusedRideMode {
+                        focusedRideOverlay
+                    } else if vm.selectedTab == .map {
+                        exploreMapOverlay
+                    } else {
+                        embeddedTabContainer
+                    }
+                    
+                    // FLOATING 4-TAB BAR (Visible whenever NOT in Focused Ride Mode or Route Preview)
+                    if !vm.isInFocusedRideMode && !vm.isRoutePreviewActive {
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            bottomTabBar
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 4)
+                        }
+                    }
+                    
+                    // GLOBAL TOAST BANNER
+                    if let toast = vm.toastBannerMessage {
+                        VStack {
+                            toastPill(text: toast)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 56)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                            Spacer()
+                        }
+                        .allowsHitTesting(false)
+                    }
                 }
-            }
-            
-            // 4. GLOBAL TOAST BANNER
-            if let toast = vm.toastBannerMessage {
-                VStack {
-                    toastPill(text: toast)
-                        .padding(.top, 56)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                    Spacer()
-                }
-                .allowsHitTesting(false)
+                .frame(width: geo.size.width, height: geo.size.height)
             }
         }
         .sheet(isPresented: $vm.isSearchSheetPresented) {
@@ -1005,7 +1017,7 @@ public struct MainDashboardView: View {
                                     .font(.system(size: 14, weight: .heavy, design: .rounded))
                                     .foregroundColor(.white.opacity(0.88))
                                     .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
+                                    .minimumScaleFactor(0.75)
                             }
                         }
                         
@@ -1258,6 +1270,9 @@ public struct MainDashboardView: View {
             Text(text)
                 .font(.system(size: 13, weight: .bold, design: .rounded))
                 .foregroundColor(.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .minimumScaleFactor(0.85)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
@@ -1694,15 +1709,15 @@ private struct IsolatedActiveRideBottomDeck: View {
                     }
                 }
             } else {
-                // Paired Riding: Spacious 50pt Ride Controls + Giant 68pt Tactical Intercom Bar
-                HStack(spacing: 8) {
+                // Paired Riding: Compact 48pt Ride Controls (fits all 5 controls inside 393pt screens) + Giant 68pt Tactical Intercom Bar
+                HStack(spacing: 6) {
                     Button(action: {
                         metricsManager.togglePause()
                     }) {
                         Image(systemName: metricsManager.isPaused ? "play.fill" : "pause.fill")
-                            .font(.system(size: 20, weight: .black))
+                            .font(.system(size: 19, weight: .black))
                             .foregroundColor(.black)
-                            .frame(width: 50, height: 50)
+                            .frame(width: 48, height: 48)
                             .background(Circle().fill(CockpitTheme.neonAmber))
                     }
                     
@@ -1712,14 +1727,14 @@ private struct IsolatedActiveRideBottomDeck: View {
                         }) {
                             HStack(spacing: 4) {
                                 Image(systemName: "flag.fill")
-                                Text("+ Lap")
+                                Text("Lap")
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
                             }
-                            .font(.system(size: 15, weight: .black, design: .rounded))
+                            .font(.system(size: 14, weight: .black, design: .rounded))
                             .foregroundColor(.black)
-                            .padding(.horizontal, 14)
-                            .frame(height: 50)
+                            .padding(.horizontal, 10)
+                            .frame(height: 48)
                             .background(Capsule().fill(CockpitTheme.neonCyan))
                         }
                     }
@@ -1731,30 +1746,25 @@ private struct IsolatedActiveRideBottomDeck: View {
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
-                        .font(.system(size: 15, weight: .black, design: .rounded))
+                        .font(.system(size: 14, weight: .black, design: .rounded))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .frame(height: 50)
+                        .padding(.horizontal, 11)
+                        .frame(height: 48)
                         .background(Capsule().fill(CockpitTheme.neonCoral))
                     }
                     
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
                     
                     if audioManager.hasLastPartnerMessageToReplay {
                         Button(action: {
                             audioManager.replayLastPartnerVoiceMessage()
                         }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "gobackward")
-                                Text("Replay")
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .font(.system(size: 14, weight: .black, design: .rounded))
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 12)
-                            .frame(height: 50)
-                            .background(Capsule().fill(CockpitTheme.neonAmber))
+                            Image(systemName: "gobackward")
+                                .font(.system(size: 19, weight: .black))
+                                .foregroundColor(.black)
+                                .frame(width: 48, height: 48)
+                                .background(Circle().fill(CockpitTheme.neonAmber))
+                                .accessibilityLabel("Replay last partner message")
                         }
                     }
                     
@@ -1763,7 +1773,7 @@ private struct IsolatedActiveRideBottomDeck: View {
                         let nextMode: IntercomOperatingMode = audioManager.isOpenMicEnabled ? .pushToTalk : .liveBikeCall
                         audioManager.setIntercomOperatingMode(nextMode)
                     }) {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Image(systemName: audioManager.isOpenMicEnabled ? "phone.wave.2.fill" : "walkietalkie.fill")
                             Text(audioManager.isOpenMicEnabled ? "Live" : "PTT")
                                 .lineLimit(1)
@@ -1771,8 +1781,8 @@ private struct IsolatedActiveRideBottomDeck: View {
                         }
                         .font(.system(size: 14, weight: .black, design: .rounded))
                         .foregroundColor(audioManager.isOpenMicEnabled ? .black : .white)
-                        .padding(.horizontal, 13)
-                        .frame(height: 50)
+                        .padding(.horizontal, 11)
+                        .frame(height: 48)
                         .background(
                             Capsule()
                                 .fill(audioManager.isOpenMicEnabled ? CockpitTheme.neonGreen : Color.white.opacity(0.16))
