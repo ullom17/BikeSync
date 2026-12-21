@@ -106,6 +106,14 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         self.myRiderName = defaultName
         super.init()
         
+        speechSynthesizer.usesApplicationAudioSession = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+        
         loadSavedPartners()
         setupMultipeerSession(withName: defaultName, forceNewPeerID: false)
     }
@@ -229,6 +237,22 @@ public final class MultipeerRadioManager: NSObject, ObservableObject {
         advertiser?.stopAdvertisingPeer()
         browser?.stopBrowsingForPeers()
         session?.disconnect()
+    }
+    
+    @objc private func handleAppWillEnterForeground() {
+        if !isPaired && connectionState == .notConnected {
+            restartDiscoveryServices()
+        }
+    }
+    
+    /// Restarts Bonjour advertiser & browser without tearing down the active MCSession
+    private func restartDiscoveryServices() {
+        advertiser?.stopAdvertisingPeer()
+        browser?.stopBrowsingForPeers()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self = self, !self.isPaired else { return }
+            self.startServices()
+        }
     }
     
     /// Full clean radio reset: stops advertiser & browser, disconnects session, creates fresh session+advertiser+browser together
@@ -517,6 +541,11 @@ extension MultipeerRadioManager: MCSessionDelegate {
                     self.speakAlert(alertText)
                     self.delegate?.radioManagerDidLosePartner(self, lastCoordinate: lastCoord, lastDistanceFeet: lastDist)
                     self.delegate?.radioManager(self, didChangeState: .notConnected, peerName: cleanName)
+                    
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                        guard let self = self, !self.isPaired && self.connectionState == .notConnected else { return }
+                        self.restartDiscoveryServices()
+                    }
                 } else {
                     self.pairingStatusMessage = "Handshake didn't complete — tap Reset Radio below, then tap Pair"
                 }

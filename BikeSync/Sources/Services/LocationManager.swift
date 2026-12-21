@@ -54,6 +54,10 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         userLocation != nil
     }
     
+    public var isBackgroundLocationEnabled: Bool {
+        locationManager.allowsBackgroundLocationUpdates
+    }
+    
     public override init() {
         super.init()
         locationManager.delegate = self

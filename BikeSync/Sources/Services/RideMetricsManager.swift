@@ -134,6 +134,7 @@ public final class RideMetricsManager: ObservableObject {
     public var onSplitRecorded: ((RideLapSplit) -> Void)?
     
     private var timer: Timer?
+    private var lastTickTimestamp: Date?
     private var lastLocation: CLLocation?
     private var lastTrackRecordLocation: CLLocation?
     private var consecutiveSlowSeconds: Int = 0
@@ -219,6 +220,7 @@ public final class RideMetricsManager: ObservableObject {
         lastSplitMovingSeconds = 0
         lastSplitElevationFeet = 0.0
         nextAutoMileTarget = 1
+        lastTickTimestamp = Date()
         
         startTimer()
     }
@@ -227,6 +229,9 @@ public final class RideMetricsManager: ObservableObject {
         guard isRideActive else { return }
         haptic.notificationOccurred(.warning)
         isPaused.toggle()
+        if !isPaused {
+            lastTickTimestamp = Date()
+        }
     }
     
     /// Manual +Lap Button Action
@@ -292,10 +297,13 @@ public final class RideMetricsManager: ObservableObject {
     
     private func tick() {
         guard isRideActive, !isPaused else { return }
-        elapsedSeconds += 1
+        let now = Date()
+        let delta = max(1, min(600, Int(round(now.timeIntervalSince(lastTickTimestamp ?? now)))))
+        lastTickTimestamp = now
+        elapsedSeconds += delta
         
         if !isAutoPaused {
-            movingSeconds += 1
+            movingSeconds += delta
             if movingSeconds >= 3 && totalDistanceMiles > 0 {
                 let rawAvg = (totalDistanceMiles / Double(movingSeconds)) * 3600.0
                 averageSpeedMph = maxSpeedMph > 0.5 ? min(rawAvg, maxSpeedMph) : min(rawAvg, 45.0)

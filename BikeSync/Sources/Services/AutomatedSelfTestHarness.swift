@@ -278,11 +278,12 @@ public final class AutomatedSelfTestHarness {
                     }
                     let bonjourServices = info["NSBonjourServices"] as? [String] ?? []
                     let hasBonjour = bonjourServices.contains("_\(MultipeerRadioManager.serviceType)._tcp")
-                    let plistPassed = missingKeys.isEmpty && hasBonjour
+                    let bgLoc = vm.locationManager.isBackgroundLocationEnabled
+                    let plistPassed = missingKeys.isEmpty && hasBonjour && bgLoc
                     record(
                         "7. Physical Device Info.plist Privacy & Bonjour Guard",
                         passed: plistPassed,
-                        detail: "MissingPrivacyKeys=\(missingKeys.isEmpty ? "None" : missingKeys.joined(separator: ",")), BonjourService='_\(MultipeerRadioManager.serviceType)._tcp' (\(hasBonjour))"
+                        detail: "MissingPrivacyKeys=\(missingKeys.isEmpty ? "None" : missingKeys.joined(separator: ",")), BonjourService='_\(MultipeerRadioManager.serviceType)._tcp' (\(hasBonjour)), BgLocation=\(bgLoc)"
                     )
                     
                     // 8. Verify Clean UI Mode State Machine + Map Side & Alert Visibility Settings
