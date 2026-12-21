@@ -63,6 +63,11 @@ public final class LocationManager: NSObject, ObservableObject, CLLocationManage
         locationManager.headingFilter = 5.0
         locationManager.activityType = .fitness
         locationManager.pausesLocationUpdatesAutomatically = false
+        if let bgModes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String],
+           bgModes.contains("location") {
+            locationManager.allowsBackgroundLocationUpdates = true
+            locationManager.showsBackgroundLocationIndicator = true
+        }
         authorizationStatus = locationManager.authorizationStatus
     }
     

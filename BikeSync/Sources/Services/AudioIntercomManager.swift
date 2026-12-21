@@ -52,20 +52,25 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     public weak var delegate: AudioIntercomDelegate?
     
     /// Set by ViewModel so PTT knows whether to auto-play back a local mic test when riding solo
-    public var isCurrentlyPairedWithRealPartner: Bool = false
+    public var isCurrentlyPairedWithRealPartner: Bool = false {
+        didSet {
+            if isCurrentlyPairedWithRealPartner && !oldValue {
+                audioQueue.async { [weak self] in
+                    self?.ensurePlaybackEngineOnQueue()
+                }
+            }
+        }
+    }
     /// Live cycling speed in mph used for Speed-Adaptive Volume Boost
     public var currentCyclingSpeedMph: Double = 0.0
     
     // Dedicated high-priority background queue so AVAudioSession / AVAudioEngine NEVER block the main UI thread
     private let audioQueue = DispatchQueue(label: "com.bikesync.audioEngineQueue", qos: .userInteractive)
     
-    // Output-only Playback Engine (NEVER touches .inputNode so iOS Mic Indicator stays OFF when idle!)
-    private var playbackEngine: AVAudioEngine?
+    // Unified Audio Engine (never attaches .inputNode tap unless PTT/Open Mic is actively transmitting, so iOS Mic Indicator stays OFF when idle)
+    private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var isPlaybackReady = false
-    
-    // On-Demand Microphone Capture Engine (ONLY runs while PTT is held/latched or Open Mic is toggled ON!)
-    private var captureEngine: AVAudioEngine?
     private var isMicHardwareActive = false
     
     // Fast lock-free flags read by the real-time audio thread
@@ -97,6 +102,8 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     private var incomingJitterQueue: [AVAudioPCMBuffer] = []
     private var isJitterBuffering: Bool = false
     private var lastIncomingAudioTimestamp: TimeInterval = 0
+    private var incomingVoiceResetWorkItem: DispatchWorkItem?
+    private var jitterFlushWorkItem: DispatchWorkItem?
     
     private var lastVoiceAboveGateTimestamp: TimeInterval = 0
     private var lastUIUpdateTimestamp: TimeInterval = 0
@@ -243,9 +250,14 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
     }
     
     private func ensurePlaybackEngineOnQueue() {
-        if isPlaybackReady, let engine = playbackEngine, engine.isRunning {
+        if isPlaybackReady, let engine = audioEngine, engine.isRunning {
             return
         }
+        
+        audioEngine?.stop()
+        audioEngine = nil
+        playerNode = nil
+        isPlaybackReady = false
         
         let session = AVAudioSession.sharedInstance()
         do {
@@ -279,7 +291,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         do {
             try engine.start()
             player.play()
-            self.playbackEngine = engine
+            self.audioEngine = engine
             self.playerNode = player
             self.isPlaybackReady = true
         } catch {
@@ -287,10 +299,12 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         }
     }
     
-    /// Deactivates our audio session with .notifyOthersOnDeactivation when voice ends so Spotify/Apple Music restores volume or auto-resumes!
+    /// Deactivates our audio session with .notifyOthersOnDeactivation when voice ends (when not paired) so Spotify/Apple Music restores volume or auto-resumes!
     private func restoreBackgroundMusicIfIdleOnQueue() {
-        guard !isMicHardwareActive && !isPlayingBackFlag && !isReceivingPartnerVoice else { return }
-        playbackEngine?.stop()
+        guard !isMicHardwareActive && !isPlayingBackFlag && !isReceivingPartnerVoice && !isCurrentlyPairedWithRealPartner else { return }
+        audioEngine?.stop()
+        audioEngine = nil
+        playerNode = nil
         isPlaybackReady = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -300,6 +314,16 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         // Skip redundant hardware boot if user already released PTT or muted/closed Live Call before audioQueue reached this block
         let shouldRunMic = isPTTFlag || (isOpenMicFlag && !isMuted)
         guard shouldRunMic, !isMicHardwareActive else { return }
+        
+        if audioEngine != nil {
+            audioEngine?.inputNode.removeTap(onBus: 0)
+            audioEngine?.stop()
+            audioEngine = nil
+            playerNode = nil
+            isPlaybackReady = false
+        }
+        
+        isMicHardwareActive = true
         
         let session = AVAudioSession.sharedInstance()
         do {
@@ -318,17 +342,18 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             logger.error("AVAudioSession playAndRecord switch error: \(error.localizedDescription)")
         }
         
-        playbackEngine?.stop()
-        isPlaybackReady = false
-        isMicHardwareActive = true
-        ensurePlaybackEngineOnQueue()
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
         
-        let capEngine = AVAudioEngine()
-        let inputNode = capEngine.inputNode
+        let inputNode = engine.inputNode
         let hwFormat = inputNode.inputFormat(forBus: 0)
         
         guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
             logger.error("Invalid microphone input format")
+            isMicHardwareActive = false
+            ensurePlaybackEngineOnQueue()
             return
         }
         
@@ -338,15 +363,21 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.processCapturedBuffer(buffer, hardwareSampleRate: hwFormat.sampleRate)
         }
         
-        capEngine.prepare()
+        engine.prepare()
         do {
-            try capEngine.start()
-            self.captureEngine = capEngine
-            self.isMicHardwareActive = true
+            try engine.start()
+            player.play()
+            self.audioEngine = engine
+            self.playerNode = player
+            self.isPlaybackReady = true
             updateRouteDescriptionOnMain()
-            logger.info("On-demand microphone capture started.")
+            logger.info("Unified microphone + playback audio engine started.")
         } catch {
-            logger.error("Failed to start captureEngine: \(error.localizedDescription)")
+            logger.error("Failed to start unified audioEngine: \(error.localizedDescription)")
+            self.isMicHardwareActive = false
+            self.audioEngine = nil
+            self.playerNode = nil
+            self.isPlaybackReady = false
         }
     }
     
@@ -354,11 +385,11 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         guard isMicHardwareActive else { return }
         isMicHardwareActive = false
         
-        if let capEngine = captureEngine {
-            capEngine.inputNode.removeTap(onBus: 0)
-            capEngine.stop()
-        }
-        captureEngine = nil
+        audioEngine?.inputNode.removeTap(onBus: 0)
+        audioEngine?.stop()
+        audioEngine = nil
+        playerNode = nil
+        isPlaybackReady = false
         
         let session = AVAudioSession.sharedInstance()
         do {
@@ -368,8 +399,6 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             logger.error("AVAudioSession restore to playback error: \(error.localizedDescription)")
         }
         
-        playbackEngine?.stop()
-        isPlaybackReady = false
         ensurePlaybackEngineOnQueue()
         updateRouteDescriptionOnMain()
     }
@@ -684,7 +713,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             
             self.ensurePlaybackEngineOnQueue()
             guard let playerNode = self.playerNode,
-                  let engine = self.playbackEngine,
+                  let engine = self.audioEngine,
                   engine.isRunning,
                   let pcmBuffer = AVAudioPCMBuffer(pcmFormat: self.playbackFormat, frameCapacity: frameCount),
                   let floatPtr = pcmBuffer.floatChannelData?[0] else { return }
@@ -706,9 +735,29 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                 }
             }
             
+            // Always schedule an idle timeout so isReceivingPartnerVoice never gets stuck true on a 1-packet burst
+            self.incomingVoiceResetWorkItem?.cancel()
+            let resetWork = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                if !self.currentIncomingPartnerFloats.isEmpty {
+                    self.lastCompletedPartnerFloats = self.currentIncomingPartnerFloats
+                }
+                DispatchQueue.main.async {
+                    if self.isReceivingPartnerVoice {
+                        self.isReceivingPartnerVoice = false
+                    }
+                    self.hasLastPartnerMessageToReplay = !self.lastCompletedPartnerFloats.isEmpty
+                }
+                self.restoreBackgroundMusicIfIdleOnQueue()
+            }
+            self.incomingVoiceResetWorkItem = resetWork
+            self.audioQueue.asyncAfter(deadline: .now() + 0.85, execute: resetWork)
+            
             if self.isJitterBuffering {
                 self.incomingJitterQueue.append(pcmBuffer)
                 if self.incomingJitterQueue.count >= 2 {
+                    self.jitterFlushWorkItem?.cancel()
+                    self.jitterFlushWorkItem = nil
                     self.isJitterBuffering = false
                     for queued in self.incomingJitterQueue {
                         playerNode.scheduleBuffer(queued, at: nil, options: [], completionHandler: nil)
@@ -717,26 +766,27 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
                     if !playerNode.isPlaying {
                         playerNode.play()
                     }
+                } else {
+                    // Flush a single buffered packet after 0.18s if no second packet arrives
+                    self.jitterFlushWorkItem?.cancel()
+                    let flushWork = DispatchWorkItem { [weak self] in
+                        guard let self = self, self.isJitterBuffering, !self.incomingJitterQueue.isEmpty else { return }
+                        self.isJitterBuffering = false
+                        if let pNode = self.playerNode, let eng = self.audioEngine, eng.isRunning {
+                            for queued in self.incomingJitterQueue {
+                                pNode.scheduleBuffer(queued, at: nil, options: [], completionHandler: nil)
+                            }
+                            if !pNode.isPlaying {
+                                pNode.play()
+                            }
+                        }
+                        self.incomingJitterQueue.removeAll(keepingCapacity: true)
+                    }
+                    self.jitterFlushWorkItem = flushWork
+                    self.audioQueue.asyncAfter(deadline: .now() + 0.18, execute: flushWork)
                 }
             } else {
-                playerNode.scheduleBuffer(pcmBuffer, at: nil, options: []) { [weak self] in
-                    guard let self = self else { return }
-                    self.audioQueue.async {
-                        let elapsed = Date().timeIntervalSince1970 - self.lastIncomingAudioTimestamp
-                        if elapsed > 0.55 {
-                            if !self.currentIncomingPartnerFloats.isEmpty {
-                                self.lastCompletedPartnerFloats = self.currentIncomingPartnerFloats
-                            }
-                            DispatchQueue.main.async {
-                                if self.isReceivingPartnerVoice {
-                                    self.isReceivingPartnerVoice = false
-                                }
-                                self.hasLastPartnerMessageToReplay = !self.lastCompletedPartnerFloats.isEmpty
-                            }
-                            self.restoreBackgroundMusicIfIdleOnQueue()
-                        }
-                    }
-                }
+                playerNode.scheduleBuffer(pcmBuffer, at: nil, options: [], completionHandler: nil)
                 if !playerNode.isPlaying {
                     playerNode.play()
                 }
@@ -778,7 +828,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
             self.ensurePlaybackEngineOnQueue()
             guard !samples.isEmpty,
                   let playerNode = self.playerNode,
-                  let engine = self.playbackEngine,
+                  let engine = self.audioEngine,
                   engine.isRunning else {
                 DispatchQueue.main.async { completion() }
                 return
@@ -848,7 +898,7 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         guard AppSettingsManager.shared.walkieChirpEnabled else { return }
         ensurePlaybackEngineOnQueue()
         guard let playerNode = self.playerNode,
-              let engine = self.playbackEngine,
+              let engine = self.audioEngine,
               engine.isRunning,
               let chirpBuffer = rising ? cachedRisingChirp : cachedFallingChirp else { return }
         
@@ -896,12 +946,24 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         self.audioBands = Array(repeating: 0.14, count: 12)
     }
     
-    // MARK: - Safe Route Change Monitoring
+    // MARK: - Safe Route Change, Interruption & Media Reset Monitoring
     private func monitorAudioRouteChanges() {
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleRouteChange),
             name: AVAudioSession.routeChangeNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption),
+            name: AVAudioSession.interruptionNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMediaServicesReset),
+            name: AVAudioSession.mediaServicesWereResetNotification,
             object: nil
         )
     }
@@ -919,14 +981,72 @@ public final class AudioIntercomManager: NSObject, ObservableObject {
         
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            self.playbackEngine?.stop()
-            self.isPlaybackReady = false
-            if self.isMicHardwareActive {
+            let wasMicActive = self.isMicHardwareActive
+            if wasMicActive {
+                self.audioEngine?.inputNode.removeTap(onBus: 0)
                 self.isMicHardwareActive = false
-                self.captureEngine?.inputNode.removeTap(onBus: 0)
-                self.captureEngine?.stop()
-                self.captureEngine = nil
+            }
+            self.audioEngine?.stop()
+            self.audioEngine = nil
+            self.playerNode = nil
+            self.isPlaybackReady = false
+            
+            if wasMicActive || (self.isOpenMicFlag && !self.isMuted) || self.isPTTFlag {
                 self.startMicCaptureOnQueue()
+            } else if self.isCurrentlyPairedWithRealPartner {
+                self.ensurePlaybackEngineOnQueue()
+            }
+        }
+    }
+    
+    @objc private func handleAudioInterruption(notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
+        
+        switch type {
+        case .began:
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                if self.isMicHardwareActive {
+                    self.audioEngine?.inputNode.removeTap(onBus: 0)
+                    self.isMicHardwareActive = false
+                }
+                self.audioEngine?.stop()
+                self.audioEngine = nil
+                self.playerNode = nil
+                self.isPlaybackReady = false
+            }
+        case .ended:
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                if (self.isOpenMicFlag && !self.isMuted) || self.isPTTFlag {
+                    self.startMicCaptureOnQueue()
+                } else if self.isCurrentlyPairedWithRealPartner {
+                    self.ensurePlaybackEngineOnQueue()
+                }
+            }
+        @unknown default:
+            break
+        }
+    }
+    
+    @objc private func handleMediaServicesReset(notification: Notification) {
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.isMicHardwareActive {
+                self.audioEngine?.inputNode.removeTap(onBus: 0)
+            }
+            self.audioEngine?.stop()
+            self.audioEngine = nil
+            self.playerNode = nil
+            self.isPlaybackReady = false
+            self.isMicHardwareActive = false
+            
+            if (self.isOpenMicFlag && !self.isMuted) || self.isPTTFlag {
+                self.startMicCaptureOnQueue()
+            } else if self.isCurrentlyPairedWithRealPartner {
+                self.ensurePlaybackEngineOnQueue()
             }
         }
     }
